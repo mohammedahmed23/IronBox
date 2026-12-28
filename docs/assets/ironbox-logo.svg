@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Brushed titanium outer bevels (high contrast on both dark & light taskbars) -->
+    <linearGradient id="g_top_A_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#D8E1EC"/>
+    </linearGradient>
+    <linearGradient id="g_top_A_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B9BB2"/>
+      <stop offset="100%" stop-color="#5B6B82"/>
+    </linearGradient>
+    <linearGradient id="g_top_B_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="g_top_B_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#3F4E63"/>
+    </linearGradient>
+
+    <linearGradient id="g_left_A_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EEF2F7"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="g_left_A_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B9BB2"/>
+      <stop offset="100%" stop-color="#5B6B82"/>
+    </linearGradient>
+    <linearGradient id="g_left_B_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B9BB2"/>
+      <stop offset="100%" stop-color="#5B6B82"/>
+    </linearGradient>
+    <linearGradient id="g_left_B_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#C4D0DF"/>
+    </linearGradient>
+
+    <linearGradient id="g_right_A_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#8FA0B7"/>
+    </linearGradient>
+    <linearGradient id="g_right_A_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EEF2F7"/>
+      <stop offset="100%" stop-color="#C4D0DF"/>
+    </linearGradient>
+    <linearGradient id="g_right_B_out" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#3F4E63"/>
+    </linearGradient>
+    <linearGradient id="g_right_B_in" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <!-- Vibrant Sky-Cyan Virtualized Core Cube -->
+    <linearGradient id="g_cube_top" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#7EE8FF"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="g_cube_left" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22B8F6"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="g_cube_right" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+
+  <g stroke-linejoin="miter">
+    <polygon points="256.00,12.00 57.19,126.78 96.16,149.28 256.00,57.00" fill="url(#g_top_A_out)"/>
+    <polygon points="256.00,57.00 96.16,149.28 136.86,172.78 256.00,104.00"  fill="url(#g_top_A_in)"/>
+    <polygon points="256.00,12.00 454.81,126.78 415.84,149.28 256.00,57.00" fill="url(#g_top_B_out)"/>
+    <polygon points="256.00,57.00 415.84,149.28 375.14,172.78 256.00,104.00"  fill="url(#g_top_B_in)"/>
+    <polyline points="96.16,149.28 256.00,57.00 415.84,149.28" fill="none" stroke="#FFFFFF" stroke-opacity="0.62" stroke-width="2.4" stroke-linecap="butt"/>
+    <polygon points="57.19,126.78 256.00,12.00 454.81,126.78 375.14,172.78 256.00,104.00 136.86,172.78" fill="none" stroke="#334155" stroke-opacity="0.42" stroke-width="2.4"/>
+
+    <polygon points="44.69,378.00 44.69,148.43 83.66,170.93 83.66,355.50" fill="url(#g_left_A_out)"/>
+    <polygon points="83.66,355.50 83.66,170.93 124.36,194.43 124.36,332.00"  fill="url(#g_left_A_in)"/>
+    <polygon points="44.69,378.00 243.50,492.78 243.50,447.78 83.66,355.50" fill="url(#g_left_B_out)"/>
+    <polygon points="83.66,355.50 243.50,447.78 243.50,400.78 124.36,332.00"  fill="url(#g_left_B_in)"/>
+    <polyline points="83.66,170.93 83.66,355.50 243.50,447.78" fill="none" stroke="#FFFFFF" stroke-opacity="0.50" stroke-width="2.4" stroke-linecap="butt"/>
+    <polygon points="44.69,148.43 44.69,378.00 243.50,492.78 243.50,400.78 124.36,332.00 124.36,194.43" fill="none" stroke="#334155" stroke-opacity="0.42" stroke-width="2.4"/>
+
+    <polygon points="467.31,378.00 467.31,148.43 428.34,170.93 428.34,355.50" fill="url(#g_right_A_out)"/>
+    <polygon points="428.34,355.50 428.34,170.93 387.64,194.43 387.64,332.00"  fill="url(#g_right_A_in)"/>
+    <polygon points="467.31,378.00 268.50,492.78 268.50,447.78 428.34,355.50" fill="url(#g_right_B_out)"/>
+    <polygon points="428.34,355.50 268.50,447.78 268.50,400.78 387.64,332.00"  fill="url(#g_right_B_in)"/>
+    <polyline points="428.34,170.93 428.34,355.50 268.50,447.78" fill="none" stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="2.4" stroke-linecap="butt"/>
+    <polygon points="467.31,148.43 467.31,378.00 268.50,492.78 268.50,400.78 387.64,332.00 387.64,194.43" fill="none" stroke="#334155" stroke-opacity="0.45" stroke-width="2.4"/>
+  </g>
+
+  <g stroke-linejoin="round">
+    <polygon points="256.00,148.00 349.53,202.00 256.00,256.00 162.47,202.00"   fill="url(#g_cube_top)"/>
+    <polygon points="162.47,202.00 256.00,256.00 256.00,364.00 162.47,310.00"  fill="url(#g_cube_left)"/>
+    <polygon points="256.00,256.00 349.53,202.00 349.53,310.00 256.00,364.00" fill="url(#g_cube_right)"/>
+    <polyline points="162.47,202.00 256.00,256.00 349.53,202.00" fill="none" stroke="#E0F2FE" stroke-opacity="0.90" stroke-width="3.4" stroke-linecap="round"/>
+    <line x1="256.00" y1="256.00" x2="256.00" y2="364.00" stroke="#BAE6FD" stroke-opacity="0.75" stroke-width="3.2" stroke-linecap="round"/>
+    <polygon points="256.00,148.00 349.53,202.00 349.53,310.00 256.00,364.00 162.47,310.00 162.47,202.00" fill="none" stroke="#0369A1" stroke-opacity="0.40" stroke-width="2.2"/>
+  </g>
+</svg>

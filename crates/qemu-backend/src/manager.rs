@@ -28,7 +28,10 @@ use vm_storage::calculate_disks_actual_bytes;
 use crate::args::{build_qemu_command_with_aux, AuxRuntimePorts, SwtpmEndpoint};
 use crate::diagnostics::{collect_host_diagnostics, resolve_accelerator};
 use crate::error::BackendError;
-use crate::qga::{push_file_via_guest_agent, query_guest_agent, GuestAgentSnapshot};
+use crate::qga::{
+    apply_linux_resolution_via_guest_agent, push_file_via_guest_agent, query_guest_agent,
+    GuestAgentSnapshot,
+};
 use crate::qmp::QmpClient;
 
 const MAX_LOG_LINES_PER_VM: usize = 500;
@@ -817,6 +820,23 @@ impl VmRuntimeManager {
             .and_then(|r| r.qga_port)
             .ok_or_else(|| BackendError::NotRunning(vm_id.to_string()))?;
         push_file_via_guest_agent(qga_port, guest_path, bytes).await
+    }
+
+    /// Assists Linux X11/XFCE guests in applying an updated EDID or custom RandR resolution via QGA.
+    pub async fn apply_guest_resolution_qga(
+        &self,
+        vm_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<String, BackendError> {
+        let qga_port = self
+            .running
+            .lock()
+            .await
+            .get(vm_id)
+            .and_then(|r| r.qga_port)
+            .ok_or_else(|| BackendError::NotRunning(vm_id.to_string()))?;
+        apply_linux_resolution_via_guest_agent(qga_port, width, height).await
     }
 
     /// Sends ACPI graceful shutdown via QMP (`system_powerdown`).

@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, RefreshCw, Shield, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, RefreshCw, XCircle } from "lucide-react";
 import { api } from "../api/client";
 import type { HostDiagnosticsReport } from "../api/types";
 
@@ -29,7 +29,7 @@ export function SetupWizardModal({
       <div className="modal-card stack" style={{ maxWidth: 620 }}>
         <div className="row" style={{ gap: 12 }}>
           <div className="brand-mark">
-            <Shield size={19} />
+            <img src="/ironbox-logo.svg" alt="IronBox" width={34} height={34} draggable={false} />
           </div>
           <div>
             <h3 style={{ margin: 0, fontSize: 18 }}>IronBox First-Run Setup Assistant</h3>

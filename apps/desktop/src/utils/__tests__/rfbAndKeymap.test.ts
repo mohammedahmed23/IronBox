@@ -6,8 +6,14 @@ import {
   matchesReleaseShortcut,
 } from "../keymap";
 import {
+  alignResolutionForVirtio,
+  computeTargetViewportResolution,
+  RESOLUTION_PRESETS,
+} from "../displayResolutions";
+import {
   bgraToCanvasU32,
   buildQemuExtendedKeyEvent,
+  buildSetDesktopSizePacket,
   ByteStreamBuffer,
   computeVncAuthResponse,
 } from "../rfbClient";
@@ -113,5 +119,75 @@ describe("Format helpers", () => {
     expect(formatUptime(3665)).toBe("1h 1m 5s");
     expect(osProfileLabel("kali_linux")).toBe("Kali Linux");
     expect(osProfileLabel("windows11")).toBe("Windows 11");
+  });
+});
+
+describe("Resolution EDID alignment, HiDPI math, and RFB SetDesktopSize", () => {
+  it("aligns arbitrary custom widths to multiple-of-8 EDID boundaries and even heights", () => {
+    // 1462x914 -> 1456x914 (1456 % 8 === 0) so Xorg/XFCE modesetting accepts CVT EDID cleanly
+    const res = alignResolutionForVirtio(1462, 914);
+    expect(res).toEqual({ width: 1456, height: 914, adjusted: true });
+    expect(res.width % 8).toBe(0);
+    expect(res.height % 2).toBe(0);
+
+    // Exact standard presets stay unadjusted
+    expect(alignResolutionForVirtio(1920, 1080)).toEqual({
+      width: 1920,
+      height: 1080,
+      adjusted: false,
+    });
+    expect(alignResolutionForVirtio(2560, 1440)).toEqual({
+      width: 2560,
+      height: 1440,
+      adjusted: false,
+    });
+
+    // Clamps out-of-range inputs safely
+    expect(alignResolutionForVirtio(200, 100)).toEqual({
+      width: 640,
+      height: 480,
+      adjusted: true,
+    });
+    expect(alignResolutionForVirtio(9999, 5000)).toEqual({
+      width: 5120,
+      height: 2880,
+      adjusted: true,
+    });
+  });
+
+  it("computes 1x logical vs native HiDPI viewport targets cleanly", () => {
+    // Windows 11 QHD display at 150% DPI scaling: 1462x914 logical viewport
+    const logical = computeTargetViewportResolution(1462, 914, false, 1.5);
+    expect(logical.width).toBe(1456);
+    expect(logical.height).toBe(914);
+
+    const physical = computeTargetViewportResolution(1462, 914, true, 1.5);
+    expect(physical.width).toBe(2192);
+    expect(physical.height).toBe(1370);
+    expect(physical.width % 8).toBe(0);
+  });
+
+  it("encodes 24-byte SetDesktopSize preserving server screenId and flags", () => {
+    const { packet, width, height } = buildSetDesktopSizePacket(1462, 914, 0x12345678, 0x00000003);
+    expect(packet.length).toBe(24);
+    expect(width).toBe(1456);
+    expect(height).toBe(914);
+    const dv = new DataView(packet.buffer);
+    expect(packet[0]).toBe(251);
+    expect(dv.getUint16(2, false)).toBe(1456);
+    expect(dv.getUint16(4, false)).toBe(914);
+    expect(packet[6]).toBe(1);
+    expect(dv.getUint32(8, false)).toBe(0x12345678);
+    expect(dv.getUint16(16, false)).toBe(1456);
+    expect(dv.getUint16(18, false)).toBe(914);
+    expect(dv.getUint32(20, false)).toBe(0x00000003);
+  });
+
+  it("ensures every built-in preset is 8px-width and 2px-height EDID-aligned", () => {
+    expect(RESOLUTION_PRESETS.length).toBeGreaterThanOrEqual(12);
+    for (const preset of RESOLUTION_PRESETS) {
+      expect(preset.width % 8).toBe(0);
+      expect(preset.height % 2).toBe(0);
+    }
   });
 });

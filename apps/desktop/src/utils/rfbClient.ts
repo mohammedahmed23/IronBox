@@ -14,6 +14,8 @@
  * - Bidirectional clipboard sync via ClientCutText / ServerCutText (bridged by QEMU qemu-vdagent)
  */
 
+import { alignResolutionForVirtio } from "./displayResolutions";
+
 export type RfbConnectionState = "disconnected" | "connecting" | "authenticating" | "connected" | "error";
 
 export interface RfbTelemetry {
@@ -24,6 +26,7 @@ export interface RfbTelemetry {
   fps: number;
   extendedDesktopSizeSupported: boolean;
   qemuExtendedKeySupported: boolean;
+  lastResizeStatus: number;
   lastError: string | null;
 }
 
@@ -236,6 +239,32 @@ export function buildQemuExtendedKeyEvent(
 }
 
 /**
+ * Encodes an RFB SetDesktopSize (msg 251) packet with 8-pixel EDID-aligned width and
+ * server-advertised `screenId` / `screenFlags` per the ExtendedDesktopSize (-308) spec.
+ */
+export function buildSetDesktopSizePacket(
+  targetWidth: number,
+  targetHeight: number,
+  screenId = 0,
+  screenFlags = 0
+): { packet: Uint8Array; width: number; height: number } {
+  const { width: w, height: h } = alignResolutionForVirtio(targetWidth, targetHeight);
+  const msg = new Uint8Array(24);
+  const dv = new DataView(msg.buffer);
+  msg[0] = 251; // SetDesktopSize
+  dv.setUint16(2, w, false);
+  dv.setUint16(4, h, false);
+  msg[6] = 1; // number-of-screens
+  dv.setUint32(8, screenId >>> 0, false);
+  dv.setUint16(12, 0, false); // x-position
+  dv.setUint16(14, 0, false); // y-position
+  dv.setUint16(16, w, false);
+  dv.setUint16(18, h, false);
+  dv.setUint32(20, screenFlags >>> 0, false);
+  return { packet: msg, width: w, height: h };
+}
+
+/**
  * Converts one QEMU native PIXMAN_x8r8g8b8 little-endian pixel `[B, G, R, X]` into a
  * Canvas `ImageData` little-endian `Uint32` pixel `[R, G, B, 255]`.
  */
@@ -385,7 +414,7 @@ type ActiveRectState =
     }
   | { kind: "copyrect"; x: number; y: number; w: number; h: number }
   | { kind: "cursor"; hotX: number; hotY: number; w: number; h: number }
-  | { kind: "ext_desktop_size"; w: number; h: number };
+  | { kind: "ext_desktop_size"; reason: number; status: number; w: number; h: number };
 
 export class RfbClient {
   private ws: WebSocket | null = null;
@@ -412,6 +441,9 @@ export class RfbClient {
   private desktopName = "";
   private extendedDesktopSizeSupported = false;
   private qemuExtendedKeySupported = false;
+  private screenId = 0;
+  private screenFlags = 0;
+  private lastResizeStatus = 0;
   private state: RfbConnectionState = "disconnected";
   private lastError: string | null = null;
 
@@ -449,6 +481,9 @@ export class RfbClient {
     this.activeRect = null;
     this.extendedDesktopSizeSupported = false;
     this.qemuExtendedKeySupported = false;
+    this.screenId = 0;
+    this.screenFlags = 0;
+    this.lastResizeStatus = 0;
     this.lastError = null;
     this.setState("connecting");
 
@@ -537,6 +572,7 @@ export class RfbClient {
       fps: this.currentFps,
       extendedDesktopSizeSupported: this.extendedDesktopSizeSupported,
       qemuExtendedKeySupported: this.qemuExtendedKeySupported,
+      lastResizeStatus: this.lastResizeStatus,
       lastError: this.lastError,
     });
   }
@@ -922,7 +958,7 @@ export class RfbClient {
     }
 
     if (encoding === -308) {
-      this.activeRect = { kind: "ext_desktop_size", w, h };
+      this.activeRect = { kind: "ext_desktop_size", reason: x, status: y, w, h };
       return true;
     }
 
@@ -1312,8 +1348,24 @@ export class RfbClient {
       this.reader.restore(mark);
       return false;
     }
+    // Preserve server-assigned screen ID & flags for subsequent SetDesktopSize messages
+    if (numScreens >= 1 && screensBytes.length >= 16) {
+      const sdv = new DataView(
+        screensBytes.buffer,
+        screensBytes.byteOffset,
+        screensBytes.byteLength
+      );
+      this.screenId = sdv.getUint32(0, false);
+      this.screenFlags = sdv.getUint32(12, false);
+    }
     this.extendedDesktopSizeSupported = true;
-    this.resizeCanvas(rect.w, rect.h);
+    this.lastResizeStatus = rect.status;
+    // Only apply framebuffer resize when reason=0 (server-initiated) or status=0 (accepted)
+    if (rect.reason === 0 || rect.status === 0) {
+      this.resizeCanvas(rect.w, rect.h);
+    } else {
+      this.emitTelemetry();
+    }
     this.finishRect();
     return true;
   }
@@ -1369,32 +1421,29 @@ export class RfbClient {
   }
 
   /**
-   * Sends RFB SetDesktopSize (msg type 251) so QEMU updates `dpy_set_ui_info` -> `virtio-vga`
-   * and triggers dynamic guest resolution resizing (up to 4K 3840x2160).
+   * Sends RFB SetDesktopSize (msg type 251) with 8-pixel EDID-aligned width so QEMU updates
+   * `dpy_set_ui_info` -> `virtio-vga` and triggers dynamic guest resolution resizing up to 5K.
+   * Pass `force = true` to re-trigger a resize even if QEMU's framebuffer already reports the
+   * same dimensions (useful for nudging X11/XFCE sessions after boot or login).
    */
-  requestGuestResolution(targetWidth: number, targetHeight: number): boolean {
+  requestGuestResolution(
+    targetWidth: number,
+    targetHeight: number,
+    force = false
+  ): { sent: boolean; width: number; height: number } {
+    const { packet, width: w, height: h } = buildSetDesktopSizePacket(
+      targetWidth,
+      targetHeight,
+      this.screenId,
+      this.screenFlags
+    );
     if (this.phase !== "normal" || !this.extendedDesktopSizeSupported) {
-      return false;
+      return { sent: false, width: w, height: h };
     }
-    const w = Math.max(640, Math.min(3840, Math.floor(targetWidth / 2) * 2));
-    const h = Math.max(480, Math.min(2160, Math.floor(targetHeight / 2) * 2));
-    if (w === this.width && h === this.height) {
-      return true;
+    if (!force && w === this.width && h === this.height) {
+      return { sent: true, width: w, height: h };
     }
-
-    const msg = new Uint8Array(24);
-    const dv = new DataView(msg.buffer);
-    msg[0] = 251;
-    dv.setUint16(2, w, false);
-    dv.setUint16(4, h, false);
-    msg[6] = 1; // 1 screen
-    dv.setUint32(8, 0, false);
-    dv.setUint16(12, 0, false);
-    dv.setUint16(14, 0, false);
-    dv.setUint16(16, w, false);
-    dv.setUint16(18, h, false);
-    dv.setUint32(20, 0, false);
-    this.sendBytes(msg);
-    return true;
+    this.sendBytes(packet);
+    return { sent: true, width: w, height: h };
   }
 }

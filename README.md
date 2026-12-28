@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/ironbox-logo.svg" width="96" height="96" alt="IronBox logo" />
+
 # IronBox
 
 **IronBox — Fast, security-engineered desktop virtualization for Windows.**

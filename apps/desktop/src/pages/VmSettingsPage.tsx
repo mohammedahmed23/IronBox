@@ -37,6 +37,7 @@ import type {
   Windows11ReadinessReport,
 } from "../api/types";
 import { OsAvatar } from "../components/OsAvatar";
+import { alignResolutionForVirtio, RESOLUTION_PRESETS } from "../utils/displayResolutions";
 import { formatBytes, formatRamMb } from "../utils/format";
 
 interface VmSettingsPageProps {
@@ -810,10 +811,119 @@ export function VmSettingsPage({
                   <option value={4}>4 Displays</option>
                 </select>
               </div>
+              <div className="field">
+                <label>Default Boot Resolution (EDID Initial Mode)</label>
+                <div className="row" style={{ gap: 6 }}>
+                  <select
+                    className="select"
+                    style={{ flex: 1 }}
+                    disabled={isRunning}
+                    value={
+                      RESOLUTION_PRESETS.some(
+                        (p) =>
+                          p.width === draft.display.default_width &&
+                          p.height === draft.display.default_height
+                      )
+                        ? `${draft.display.default_width}x${draft.display.default_height}`
+                        : "custom"
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === "custom") return;
+                      const [w, h] = e.target.value.split("x").map(Number);
+                      setDraft({
+                        ...draft,
+                        display: { ...draft.display, default_width: w, default_height: h },
+                      });
+                    }}
+                  >
+                    {RESOLUTION_PRESETS.map((p) => (
+                      <option key={`${p.width}x${p.height}`} value={`${p.width}x${p.height}`}>
+                        {p.width} × {p.height} ({p.label})
+                      </option>
+                    ))}
+                    <option value="custom">
+                      Custom ({draft.display.default_width} × {draft.display.default_height})
+                    </option>
+                  </select>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={640}
+                    max={5120}
+                    step={8}
+                    style={{ width: 84 }}
+                    disabled={isRunning}
+                    value={draft.display.default_width}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        display: {
+                          ...draft.display,
+                          default_width: Number(e.target.value) || 1920,
+                        },
+                      })
+                    }
+                    onBlur={() => {
+                      const aligned = alignResolutionForVirtio(
+                        draft.display.default_width,
+                        draft.display.default_height
+                      );
+                      setDraft({
+                        ...draft,
+                        display: {
+                          ...draft.display,
+                          default_width: aligned.width,
+                          default_height: aligned.height,
+                        },
+                      });
+                    }}
+                    title="Boot width (aligned to multiple of 8 for EDID/Xorg)"
+                  />
+                  <span style={{ color: "var(--text-muted)" }}>×</span>
+                  <input
+                    className="input mono"
+                    type="number"
+                    min={480}
+                    max={2880}
+                    step={2}
+                    style={{ width: 84 }}
+                    disabled={isRunning}
+                    value={draft.display.default_height}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        display: {
+                          ...draft.display,
+                          default_height: Number(e.target.value) || 1080,
+                        },
+                      })
+                    }
+                    onBlur={() => {
+                      const aligned = alignResolutionForVirtio(
+                        draft.display.default_width,
+                        draft.display.default_height
+                      );
+                      setDraft({
+                        ...draft,
+                        display: {
+                          ...draft.display,
+                          default_width: aligned.width,
+                          default_height: aligned.height,
+                        },
+                      });
+                    }}
+                    title="Boot height (aligned to even pixels)"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="row-wrap" style={{ gap: 20 }}>
-              <label className="row" style={{ cursor: "pointer" }}>
+              <label
+                className="row"
+                style={{ cursor: "pointer" }}
+                title="OFF (Recommended for Linux / Kali XFCE): sends logical 1x pixels matching Windows DPI so fonts stay readable. ON: sends native physical monitor pixels (best when guest OS uses 150%-200% scaling)."
+              >
                 <input
                   type="checkbox"
                   disabled={isRunning}
@@ -825,7 +935,7 @@ export function VmSettingsPage({
                     })
                   }
                 />
-                <span>Sharp HiDPI Monitor Scaling</span>
+                <span>Native Physical HiDPI Pixels (leave OFF for readable 1× Linux/Kali scaling)</span>
               </label>
               <label className="row" style={{ cursor: "pointer" }}>
                 <input

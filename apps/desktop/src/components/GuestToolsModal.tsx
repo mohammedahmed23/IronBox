@@ -1,7 +1,8 @@
-import { Check, Copy, ExternalLink, Eye, EyeOff, Lock, Wrench } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, EyeOff, Lock, Monitor, Wrench } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { ShareSessionTicket, VmWithStatus } from "../api/types";
+import { LINUX_XFCE_AUTORESIZE_SETUP_CMD } from "../utils/displayResolutions";
 
 interface GuestToolsModalProps {
   vm: VmWithStatus;
@@ -143,6 +144,48 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
                 {copiedId === "linux-cmd" ? <Check size={13} /> : <Copy size={13} />}
                 {copiedId === "linux-cmd" ? "Copied!" : "Copy Install Command"}
               </button>
+            </div>
+
+            <div
+              style={{
+                padding: "11px 13px",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-subtle)",
+                fontSize: 12.5,
+              }}
+              className="stack"
+            >
+              <div className="row" style={{ gap: 6 }}>
+                <Monitor size={14} color="var(--accent)" />
+                <strong>Kali XFCE / X11 Auto-Resize & Custom Resolution Helper</strong>
+              </div>
+              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                GNOME (Ubuntu/Fedora) auto-resizes out of the box via DRM KMS. On{" "}
+                <strong>Kali XFCE, Parrot, or Debian/Arch Xorg</strong>, XFCE&apos;s{" "}
+                <span className="mono">xfsettingsd</span> often ignores EDID hotplug events — run
+                this once inside the guest (or install <span className="mono">qemu-guest-agent</span>{" "}
+                above) for instant automatic & custom resolution resizing:
+              </div>
+              <div className="log-terminal" style={{ maxHeight: 96, userSelect: "all", fontSize: 11 }}>
+                {LINUX_XFCE_AUTORESIZE_SETUP_CMD}
+              </div>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    copyText(
+                      "xfce-resize",
+                      LINUX_XFCE_AUTORESIZE_SETUP_CMD,
+                      "Copied Kali XFCE / X11 auto-resize udev helper."
+                    )
+                  }
+                >
+                  {copiedId === "xfce-resize" ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedId === "xfce-resize" ? "Copied!" : "Copy XFCE / X11 Auto-Resize Script"}
+                </button>
+              </div>
             </div>
           </div>
         )}

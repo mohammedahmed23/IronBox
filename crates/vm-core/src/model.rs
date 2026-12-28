@@ -168,7 +168,7 @@ impl Default for DisplayConfig {
             default_width: 1920,
             default_height: 1080,
             vram_mb: 64,
-            hidpi_enabled: true,
+            hidpi_enabled: false,
             clipboard_enabled: true,
             input_release_shortcut: "Ctrl+Alt+G".into(),
             enable_3d_acceleration: false,

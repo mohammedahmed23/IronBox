@@ -843,7 +843,7 @@ pub async fn import_vm(
             default_width: 1920,
             default_height: 1080,
             vram_mb: 64,
-            hidpi_enabled: true,
+            hidpi_enabled: false,
             clipboard_enabled: true,
             input_release_shortcut: prefs.input_release_shortcut.clone(),
             enable_3d_acceleration: false,
@@ -1266,6 +1266,50 @@ pub async fn get_share_session(
         .share_ticket(&vm_id)
         .await
         .ok_or_else(|| "No active shared-folder server for this VM. Start the VM first.".into())
+}
+
+/// Persists live viewer display preferences (`scaling`, `hidpi_enabled`) for a VM cleanly
+/// even while the VM is running (does not modify QEMU hardware device parameters).
+#[tauri::command]
+pub async fn update_vm_display_prefs(
+    state: State<'_, AppState>,
+    vm_id: String,
+    scaling: DisplayScalingMode,
+    hidpi_enabled: bool,
+) -> Result<VmWithStatus, String> {
+    let mut vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    vm.display.scaling = scaling;
+    vm.display.hidpi_enabled = hidpi_enabled;
+    vm.updated_at = Utc::now();
+    state.store.update_vm(&vm).map_err(|e| e.to_string())?;
+    let runtime = state.runtime.status_of(&vm).await;
+    Ok(VmWithStatus {
+        config: vm,
+        runtime,
+    })
+}
+
+/// Triggers the optional Linux X11/XFCE `xrandr` assist via QEMU Guest Agent (QGA) after
+/// RFB `SetDesktopSize` updates `virtio-vga`'s EDID mode. Safe no-op on Windows/Wayland guests.
+#[tauri::command]
+pub async fn apply_guest_resolution(
+    state: State<'_, AppState>,
+    vm_id: String,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    if !(640..=5120).contains(&width) || !(480..=2880).contains(&height) {
+        return Err("Resolution must be between 640x480 and 5120x2880.".into());
+    }
+    let vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    if vm.os_profile.is_windows() {
+        return Ok("Windows guests apply virtio-vga resolutions via viogpudo driver.".into());
+    }
+    state
+        .runtime
+        .apply_guest_resolution_qga(&vm_id, width, height)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

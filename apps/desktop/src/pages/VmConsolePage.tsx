@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera,
+  ChevronDown,
   Clipboard,
   Disc,
   ExternalLink,
@@ -8,6 +9,7 @@ import {
   Keyboard,
   Maximize2,
   Minimize2,
+  Monitor,
   Pause,
   Pin,
   PinOff,
@@ -29,8 +31,10 @@ import type {
 } from "../api/types";
 import { GuestToolsModal } from "../components/GuestToolsModal";
 import { OsAvatar } from "../components/OsAvatar";
+import { ResolutionPopover } from "../components/ResolutionPopover";
 import { StatusBadge } from "../components/StatusBadge";
 import { VmConsoleCanvas } from "../components/VmConsoleCanvas";
+import { computeTargetViewportResolution } from "../utils/displayResolutions";
 import type { RfbClient, RfbTelemetry } from "../utils/rfbClient";
 
 interface VmConsolePageProps {
@@ -76,16 +80,22 @@ export function VmConsolePage({
   const [scaling, setScaling] = useState<DisplayScalingMode>(
     activeVm?.config.display.scaling ?? "auto_resize_guest"
   );
-  const [hidpi, setHidpi] = useState(activeVm?.config.display.hidpi_enabled ?? true);
+  const [hidpi, setHidpi] = useState(activeVm?.config.display.hidpi_enabled ?? false);
   const crispPixels = true;
   const [captured, setCaptured] = useState(false);
   const [showCaptureToast, setShowCaptureToast] = useState(false);
   const [hudVisible, setHudVisible] = useState(false);
   const [hudPinned, setHudPinned] = useState(false);
   const [telemetry, setTelemetry] = useState<RfbTelemetry | null>(null);
+  const [viewportDims, setViewportDims] = useState({ width: 0, height: 0 });
+  const [resMenuOpen, setResMenuOpen] = useState(false);
+  const [resizeUnapplied, setResizeUnapplied] = useState<{ width: number; height: number } | null>(
+    null
+  );
   const [presetReq, setPresetReq] = useState<{
     width: number;
     height: number;
+    force?: boolean;
     nonce: number;
   } | null>(null);
 
@@ -101,6 +111,10 @@ export function VmConsolePage({
 
   const clientRef = useRef<RfbClient | null>(null);
   const hudHideTimerRef = useRef<number | null>(null);
+  const resizeVerifyTimerRef = useRef<number | null>(null);
+  const qgaNudgeTimerRef = useRef<number | null>(null);
+  const latestTelemetryRef = useRef<RfbTelemetry | null>(null);
+  latestTelemetryRef.current = telemetry;
 
   const isAlive =
     activeVm?.runtime.state === "running" || activeVm?.runtime.state === "paused";
@@ -109,6 +123,8 @@ export function VmConsolePage({
   useEffect(() => {
     let cancelled = false;
     setUsbMenuOpen(false);
+    setResMenuOpen(false);
+    setResizeUnapplied(null);
     setTicket(null);
     setTelemetry(null);
     if (!activeVm) {
@@ -242,8 +258,25 @@ export function VmConsolePage({
       if (hudHideTimerRef.current !== null) {
         window.clearTimeout(hudHideTimerRef.current);
       }
+      if (resizeVerifyTimerRef.current !== null) {
+        window.clearTimeout(resizeVerifyTimerRef.current);
+      }
+      if (qgaNudgeTimerRef.current !== null) {
+        window.clearTimeout(qgaNudgeTimerRef.current);
+      }
     };
   }, [fullscreen]);
+
+  // Clear unapplied resize banner once the guest confirms the requested dimensions
+  useEffect(() => {
+    if (!resizeUnapplied || !telemetry) return;
+    if (
+      Math.abs(telemetry.width - resizeUnapplied.width) <= 8 &&
+      Math.abs(telemetry.height - resizeUnapplied.height) <= 8
+    ) {
+      setResizeUnapplied(null);
+    }
+  }, [telemetry?.width, telemetry?.height, resizeUnapplied]);
 
   const handleClipboardFromGuest = useCallback(
     async (text: string) => {
@@ -361,13 +394,95 @@ export function VmConsolePage({
     }, 380);
   }
 
-  function applyResolutionPreset(val: string) {
-    if (!val) return;
-    const [w, h] = val.split("x").map(Number);
-    if (scaling === "auto_resize_guest") {
-      setScaling("fit_aspect");
+  function updateScalingAndPersist(nextScaling: DisplayScalingMode) {
+    setScaling(nextScaling);
+    if (activeVm && isTauriRuntime()) {
+      api.updateVmDisplayPrefs(activeVm.config.id, nextScaling, hidpi).catch(() => {});
     }
-    setPresetReq({ width: w, height: h, nonce: Date.now() });
+  }
+
+  function updateHidpiAndPersist(nextHidpi: boolean) {
+    setHidpi(nextHidpi);
+    if (activeVm && isTauriRuntime()) {
+      api.updateVmDisplayPrefs(activeVm.config.id, scaling, nextHidpi).catch(() => {});
+    }
+  }
+
+  const handleResizeDispatched = useCallback(
+    (targetW: number, targetH: number, isManual: boolean) => {
+      if (!activeVm) return;
+      if (resizeVerifyTimerRef.current !== null) {
+        window.clearTimeout(resizeVerifyTimerRef.current);
+      }
+      if (qgaNudgeTimerRef.current !== null) {
+        window.clearTimeout(qgaNudgeTimerRef.current);
+      }
+
+      const isLinux = !["windows10", "windows11", "windows_server"].includes(
+        activeVm.config.os_profile
+      );
+
+      // If Linux guest has qemu-guest-agent connected and hasn't resized within 450ms of
+      // QEMU updating virtio-vga EDID (typical on Kali XFCE / Xorg), nudge xrandr cleanly via QGA.
+      if (isLinux && activeVm.runtime.guest_agent_connected && isTauriRuntime()) {
+        const targetVmId = activeVm.config.id;
+        qgaNudgeTimerRef.current = window.setTimeout(() => {
+          const cur = latestTelemetryRef.current;
+          const alreadyApplied =
+            cur &&
+            Math.abs(cur.width - targetW) <= 8 &&
+            Math.abs(cur.height - targetH) <= 8;
+          if (!alreadyApplied) {
+            api.applyGuestResolution(targetVmId, targetW, targetH).catch(() => {});
+          }
+        }, 450);
+      }
+
+      // Check after 1.7s whether the guest actually adopted the requested resolution.
+      resizeVerifyTimerRef.current = window.setTimeout(() => {
+        const cur = latestTelemetryRef.current;
+        if (!cur || cur.width <= 0) return;
+        const applied =
+          Math.abs(cur.width - targetW) <= 8 && Math.abs(cur.height - targetH) <= 8;
+        if (applied) {
+          setResizeUnapplied(null);
+        } else if (isManual || isLinux) {
+          setResizeUnapplied({ width: targetW, height: targetH });
+        }
+      }, 1700);
+    },
+    [activeVm]
+  );
+
+  function applyCustomOrPresetResolution(width: number, height: number, keepAutoFit = false) {
+    if (!keepAutoFit && scaling === "auto_resize_guest") {
+      updateScalingAndPersist("fit_aspect");
+    }
+    setPresetReq({ width, height, force: true, nonce: Date.now() });
+    setResMenuOpen(false);
+  }
+
+  function handleFitWindowNow() {
+    if (viewportDims.width < 100 || viewportDims.height < 100) return;
+    const target = computeTargetViewportResolution(
+      viewportDims.width,
+      viewportDims.height,
+      hidpi,
+      window.devicePixelRatio || 1
+    );
+    updateScalingAndPersist("auto_resize_guest");
+    setPresetReq({ width: target.width, height: target.height, force: true, nonce: Date.now() });
+    setResMenuOpen(false);
+  }
+
+  async function handleRunQgaResolutionAssist(width: number, height: number) {
+    if (!activeVm) return;
+    try {
+      const msg = await api.applyGuestResolution(activeVm.config.id, width, height);
+      notify("info", `Guest X11 resize assist: ${msg}`);
+    } catch (err) {
+      notify("error", String(err));
+    }
   }
 
   if (!activeVm) {
@@ -460,48 +575,72 @@ export function VmConsolePage({
             <div className="segmented" title="Choose how the guest screen fits your window">
               <button
                 className={scaling === "auto_resize_guest" ? "active" : ""}
-                onClick={() => setScaling("auto_resize_guest")}
+                onClick={() => updateScalingAndPersist("auto_resize_guest")}
               >
                 Auto-Fit
               </button>
               <button
                 className={scaling === "native_one_to_one" ? "active" : ""}
-                onClick={() => setScaling("native_one_to_one")}
+                onClick={() => updateScalingAndPersist("native_one_to_one")}
               >
                 1:1
               </button>
               <button
                 className={scaling === "fit_aspect" ? "active" : ""}
-                onClick={() => setScaling("fit_aspect")}
+                onClick={() => updateScalingAndPersist("fit_aspect")}
               >
                 Scale
               </button>
             </div>
 
-            <select
-              className="select"
-              style={{ width: 128, padding: "6px 8px", fontSize: 12.5 }}
-              defaultValue=""
-              disabled={!isAlive || !telemetry?.extendedDesktopSizeSupported}
-              onChange={(e) => {
-                applyResolutionPreset(e.target.value);
-                e.target.value = "";
-              }}
-              title="Switch guest screen resolution manually"
-            >
-              <option value="">Resolution...</option>
-              <option value="1280x720">1280 × 720</option>
-              <option value="1920x1080">1920 × 1080 (FHD)</option>
-              <option value="2560x1440">2560 × 1440 (QHD)</option>
-              <option value="3840x2160">3840 × 2160 (4K)</option>
-            </select>
+            <div style={{ position: "relative" }}>
+              <button
+                className={`btn btn-sm ${resMenuOpen ? "btn-primary" : ""}`}
+                disabled={!isAlive || !telemetry?.extendedDesktopSizeSupported}
+                onClick={() => {
+                  setUsbMenuOpen(false);
+                  setResMenuOpen((v) => !v);
+                }}
+                title="Choose resolution preset, enter a custom resolution, or adjust HiDPI scaling"
+              >
+                <Monitor size={13} />
+                <span className="mono" style={{ fontSize: 12 }}>
+                  {telemetry && telemetry.width > 0
+                    ? `${telemetry.width}×${telemetry.height}`
+                    : "Resolution"}
+                </span>
+                <ChevronDown size={12} />
+              </button>
+              {resMenuOpen && (
+                <ResolutionPopover
+                  currentWidth={telemetry?.width ?? 0}
+                  currentHeight={telemetry?.height ?? 0}
+                  viewportWidth={viewportDims.width}
+                  viewportHeight={viewportDims.height}
+                  scaling={scaling}
+                  hidpi={hidpi}
+                  osProfile={activeVm.config.os_profile}
+                  qgaConnected={activeVm.runtime.guest_agent_connected}
+                  resizeUnappliedTarget={resizeUnapplied}
+                  onApplyResolution={applyCustomOrPresetResolution}
+                  onFitWindowNow={handleFitWindowNow}
+                  onChangeHidpi={updateHidpiAndPersist}
+                  onRunQgaAssist={handleRunQgaResolutionAssist}
+                  onOpenGuestTools={() => {
+                    setResMenuOpen(false);
+                    setGuestToolsOpen(true);
+                  }}
+                  onClose={() => setResMenuOpen(false)}
+                />
+              )}
+            </div>
 
             <button
               className={`btn btn-sm ${hidpi ? "btn-primary" : "btn-ghost"}`}
-              onClick={() => setHidpi((v) => !v)}
-              title="ON: Native physical monitor pixels. OFF: OS-scaled logical pixels for larger UI."
+              onClick={() => updateHidpiAndPersist(!hidpi)}
+              title="OFF (Recommended for Linux / Kali XFCE): logical 1× pixels matching Windows DPI. ON: native physical pixels for guests with 150%-200% scaling."
             >
-              HiDPI
+              {hidpi ? "HiDPI: Physical" : "HiDPI: 1×"}
             </button>
 
             <button
@@ -762,29 +901,64 @@ export function VmConsolePage({
                 <div className="fullscreen-hud-seg">
                   <button
                     className={scaling === "auto_resize_guest" ? "active" : ""}
-                    onClick={() => setScaling("auto_resize_guest")}
+                    onClick={() => updateScalingAndPersist("auto_resize_guest")}
                   >
                     Auto-Fit
                   </button>
                   <button
                     className={scaling === "native_one_to_one" ? "active" : ""}
-                    onClick={() => setScaling("native_one_to_one")}
+                    onClick={() => updateScalingAndPersist("native_one_to_one")}
                   >
                     1:1
                   </button>
                   <button
                     className={scaling === "fit_aspect" ? "active" : ""}
-                    onClick={() => setScaling("fit_aspect")}
+                    onClick={() => updateScalingAndPersist("fit_aspect")}
                   >
                     Scale
                   </button>
                 </div>
 
+                <div style={{ position: "relative" }}>
+                  <button
+                    className={`fullscreen-hud-btn ${resMenuOpen ? "active" : ""}`}
+                    disabled={!isAlive || !telemetry?.extendedDesktopSizeSupported}
+                    onClick={() => setResMenuOpen((v) => !v)}
+                  >
+                    <Monitor size={12} />{" "}
+                    {telemetry && telemetry.width > 0
+                      ? `${telemetry.width}×${telemetry.height}`
+                      : "Size"}
+                  </button>
+                  {resMenuOpen && (
+                    <ResolutionPopover
+                      currentWidth={telemetry?.width ?? 0}
+                      currentHeight={telemetry?.height ?? 0}
+                      viewportWidth={viewportDims.width}
+                      viewportHeight={viewportDims.height}
+                      scaling={scaling}
+                      hidpi={hidpi}
+                      osProfile={activeVm.config.os_profile}
+                      qgaConnected={activeVm.runtime.guest_agent_connected}
+                      resizeUnappliedTarget={resizeUnapplied}
+                      onApplyResolution={applyCustomOrPresetResolution}
+                      onFitWindowNow={handleFitWindowNow}
+                      onChangeHidpi={updateHidpiAndPersist}
+                      onRunQgaAssist={handleRunQgaResolutionAssist}
+                      onOpenGuestTools={() => {
+                        setResMenuOpen(false);
+                        setGuestToolsOpen(true);
+                      }}
+                      onClose={() => setResMenuOpen(false)}
+                    />
+                  )}
+                </div>
+
                 <button
                   className={`fullscreen-hud-btn ${hidpi ? "active" : ""}`}
-                  onClick={() => setHidpi((v) => !v)}
+                  onClick={() => updateHidpiAndPersist(!hidpi)}
                 >
-                  HiDPI
+                  {hidpi ? "HiDPI: Physical" : "HiDPI: 1×"}
                 </button>
 
                 <button
@@ -862,6 +1036,10 @@ export function VmConsolePage({
             clipboardEnabled={activeVm.config.display.clipboard_enabled}
             requestedPreset={presetReq}
             onTelemetry={setTelemetry}
+            onViewportChange={(w, h) =>
+              setViewportDims((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+            }
+            onResizeDispatched={handleResizeDispatched}
             onInputCaptureChange={setCaptured}
             onClipboardFromGuest={handleClipboardFromGuest}
             onClientReady={(c) => {
@@ -1017,8 +1195,22 @@ export function VmConsolePage({
                 "Click inside screen to type & control"
               )}
             </span>
-            <span className="mono" style={{ fontSize: 11.5 }}>
+            <span
+              className="mono"
+              style={{ fontSize: 11.5, cursor: isAlive ? "pointer" : "default" }}
+              title="Click to adjust resolution, custom size, or HiDPI scaling"
+              onClick={() => {
+                if (isAlive && telemetry?.extendedDesktopSizeSupported) {
+                  setResMenuOpen((v) => !v);
+                }
+              }}
+            >
               {telemetry && telemetry.width > 0 ? `${telemetry.width} × ${telemetry.height}` : "—"}
+              {resizeUnapplied && (
+                <span style={{ color: "var(--amber)", marginLeft: 6 }}>
+                  (requested {resizeUnapplied.width}×{resizeUnapplied.height} — click for XFCE fix)
+                </span>
+              )}
             </span>
             {isAlive && activeVm.runtime.guest_ips.length > 0 && (
               <span className="mono" style={{ fontSize: 11.5, color: "var(--accent)" }}>

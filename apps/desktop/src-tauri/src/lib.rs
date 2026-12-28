@@ -64,6 +64,8 @@ pub fn run() {
             commands::open_virtio_win_download,
             commands::get_display_session,
             commands::get_share_session,
+            commands::update_vm_display_prefs,
+            commands::apply_guest_resolution,
             commands::get_display_architecture,
             commands::list_display_backends,
             commands::check_windows11_readiness,

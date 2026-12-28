@@ -9,7 +9,6 @@ import {
   Network,
   Plus,
   Settings,
-  Shield,
   Sliders,
   Sun,
 } from "lucide-react";
@@ -63,7 +62,7 @@ export function Sidebar({
       <div className="brand-header">
         <div className="brand-left">
           <div className="brand-mark">
-            <Shield size={19} />
+            <img src="/ironbox-logo.svg" alt="IronBox" width={32} height={32} draggable={false} />
           </div>
           <div>
             <div className="brand-title">IronBox</div>

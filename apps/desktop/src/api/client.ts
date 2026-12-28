@@ -11,6 +11,7 @@ import type {
   DiskInfo,
   DisplayArchitectureEvaluation,
   DisplayBackendDescriptor,
+  DisplayScalingMode,
   DisplaySessionTicket,
   FileTransferResult,
   GuestAgentSnapshot,
@@ -117,6 +118,10 @@ export const api = {
   // Display & Extensions
   getDisplaySession: (vmId: string) => call<DisplaySessionTicket>("get_display_session", { vmId }),
   getShareSession: (vmId: string) => call<ShareSessionTicket>("get_share_session", { vmId }),
+  updateVmDisplayPrefs: (vmId: string, scaling: DisplayScalingMode, hidpiEnabled: boolean) =>
+    call<VmWithStatus>("update_vm_display_prefs", { vmId, scaling, hidpiEnabled }),
+  applyGuestResolution: (vmId: string, width: number, height: number) =>
+    call<string>("apply_guest_resolution", { vmId, width, height }),
   getDisplayArchitecture: () => call<DisplayArchitectureEvaluation>("get_display_architecture"),
   listDisplayBackends: () => call<DisplayBackendDescriptor[]>("list_display_backends"),
   checkWindows11Readiness: (vmId: string) =>

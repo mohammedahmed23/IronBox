@@ -342,6 +342,135 @@ pub async fn push_file_via_guest_agent(
     Ok(written)
 }
 
+/// Triggers an X11 RandR resolution apply inside a Linux guest (such as Kali XFCE, Parrot,
+/// Debian XFCE, or Arch X11) via `qemu-guest-agent` `guest-exec`.
+///
+/// Security: `width` and `height` are strictly typed integers clamped to `[640..=5120]` ×
+/// `[480..=2880]`, aligned to 8px/2px EDID boundaries, and passed strictly as positional
+/// argv parameters to a constant script (zero user string interpolation).
+pub async fn apply_linux_resolution_via_guest_agent(
+    qga_port: u16,
+    width: u32,
+    height: u32,
+) -> Result<String, BackendError> {
+    let w = ((width / 8) * 8).clamp(640, 5120);
+    let h = ((height / 2) * 2).clamp(480, 2880);
+
+    let stream = tokio::time::timeout(
+        Duration::from_millis(600),
+        TcpStream::connect(("127.0.0.1", qga_port)),
+    )
+    .await
+    .map_err(|_| BackendError::Qmp("Timed out connecting to QEMU Guest Agent.".into()))?
+    .map_err(|e| BackendError::Qmp(format!("QEMU Guest Agent unavailable: {e}")))?;
+
+    let _ = stream.set_nodelay(true);
+    let (r, mut w_half) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let io_timeout = Duration::from_secs(3);
+
+    qga_sync(&mut reader, &mut w_half, io_timeout).await?;
+
+    // Constant POSIX sh helper: locates active X11 displays, applies virtio-gpu's newly updated
+    // EDID preferred mode (or adds a CVT custom mode if needed) via xrandr without touching Wayland.
+    const LINUX_XRANDR_SCRIPT: &str = r#"
+W="$1"
+H="$2"
+command -v xrandr >/dev/null 2>&1 || exit 0
+APPLIED=0
+for sock in /tmp/.X11-unix/X*; do
+  [ -S "$sock" ] || continue
+  DISP=":${sock##*X}"
+  XAUTH=""
+  for proc_env in /proc/[0-9]*/environ; do
+    [ -r "$proc_env" ] || continue
+    if tr '\0' '\n' < "$proc_env" 2>/dev/null | grep -qx "DISPLAY=$DISP"; then
+      CAND=$(tr '\0' '\n' < "$proc_env" 2>/dev/null | sed -n 's/^XAUTHORITY=//p' | head -n1)
+      if [ -n "$CAND" ] && [ -r "$CAND" ]; then
+        XAUTH="$CAND"
+        break
+      fi
+    fi
+  done
+  if [ -z "$XAUTH" ]; then
+    for f in /home/*/.Xauthority /root/.Xauthority /run/user/*/gdm/Xauthority /var/run/lightdm/root/"$DISP"; do
+      [ -r "$f" ] && XAUTH="$f" && break
+    done
+  fi
+  export DISPLAY="$DISP"
+  [ -n "$XAUTH" ] && export XAUTHORITY="$XAUTH"
+  Q=$(xrandr --query 2>/dev/null) || continue
+  OUT=$(printf '%s\n' "$Q" | awk '/ connected/{print $1; exit}')
+  [ -n "$OUT" ] || continue
+  # Refresh connector EDID modes first (`--auto` adopts QEMU virtio-vga's new preferred EDID mode)
+  xrandr --output "$OUT" --auto >/dev/null 2>&1 || true
+  Q=$(xrandr --query 2>/dev/null) || continue
+  TARGET="${W}x${H}"
+  if printf '%s\n' "$Q" | grep -q " ${TARGET} "; then
+    xrandr --output "$OUT" --mode "$TARGET" >/dev/null 2>&1 && APPLIED=1
+  elif command -v cvt >/dev/null 2>&1; then
+    LINE=$(cvt "$W" "$H" 60 2>/dev/null | awk '/Modeline/{sub(/^.*Modeline /,""); print; exit}')
+    if [ -n "$LINE" ]; then
+      MNAME="IB_${W}x${H}"
+      TIMINGS=$(printf '%s\n' "$LINE" | sed 's/^"[^"]*"[[:space:]]*//')
+      xrandr --newmode "$MNAME" $TIMINGS >/dev/null 2>&1 || true
+      xrandr --addmode "$OUT" "$MNAME" >/dev/null 2>&1 || true
+      xrandr --output "$OUT" --mode "$MNAME" >/dev/null 2>&1 && APPLIED=1
+    fi
+  fi
+done
+printf 'applied=%s target=%sx%s\n' "$APPLIED" "$W" "$H"
+"#;
+
+    let exec_ret = qga_call(
+        &mut reader,
+        &mut w_half,
+        "guest-exec",
+        Some(json!({
+            "path": "/bin/sh",
+            "arg": ["-c", LINUX_XRANDR_SCRIPT, "ironbox-resize", w.to_string(), h.to_string()],
+            "capture-output": true
+        })),
+        io_timeout,
+    )
+    .await?;
+
+    let pid = exec_ret
+        .get("pid")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| BackendError::Qmp("QGA guest-exec did not return a PID".into()))?;
+
+    // Wait briefly (up to 2s) for xrandr helper to finish cleanly
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(st) = qga_call(
+            &mut reader,
+            &mut w_half,
+            "guest-exec-status",
+            Some(json!({ "pid": pid })),
+            io_timeout,
+        )
+        .await
+        {
+            if st.get("exited").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let out_str = st
+                    .get("out-data")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                    .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                    .unwrap_or_default();
+                return Ok(if out_str.is_empty() {
+                    format!("Requested {w}x{h} via QGA X11 helper")
+                } else {
+                    out_str
+                });
+            }
+        }
+    }
+
+    Ok(format!("Triggered QGA X11 resolution sync for {w}x{h}"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

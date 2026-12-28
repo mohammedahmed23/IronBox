@@ -196,6 +196,11 @@ pub fn build_qemu_display_args(
     args.push("-vga".into());
     args.push("none".into());
 
+    // VESA CVT/EDID horizontal active pixels must be a multiple of 8 (and height even) so
+    // Xorg `modesetting` and XFCE (`xfsettingsd`) accept the boot EDID mode cleanly.
+    let aligned_xres = ((display.default_width / 8) * 8).clamp(640, 7680);
+    let aligned_yres = ((display.default_height / 2) * 2).clamp(480, 4320);
+
     match display.adapter {
         DisplayAdapterModel::VirtioVga => {
             args.push("-device".into());
@@ -210,8 +215,7 @@ pub fn build_qemu_display_args(
                 String::new()
             };
             args.push(format!(
-                "{driver},xres={},yres={},edid=on{outputs}",
-                display.default_width, display.default_height
+                "{driver},xres={aligned_xres},yres={aligned_yres},edid=on{outputs}",
             ));
         }
         DisplayAdapterModel::VirtioGpuPci => {
@@ -227,8 +231,7 @@ pub fn build_qemu_display_args(
                 String::new()
             };
             args.push(format!(
-                "{driver},xres={},yres={},edid=on{outputs}",
-                display.default_width, display.default_height
+                "{driver},xres={aligned_xres},yres={aligned_yres},edid=on{outputs}",
             ));
         }
         DisplayAdapterModel::StdVga => {
@@ -350,5 +353,19 @@ mod tests {
         let args = build_qemu_display_args(&cfg, true, Some(5905), None, true, true, true).unwrap();
         assert!(args.iter().any(|a| a.starts_with("virtio-vga-gl,")));
         assert!(args.iter().any(|a| a.starts_with("egl-headless,")));
+    }
+
+    #[test]
+    fn aligns_boot_edid_xres_to_multiple_of_8_and_even_yres() {
+        let cfg = DisplayConfig {
+            default_width: 1462,
+            default_height: 915,
+            ..DisplayConfig::default()
+        };
+        let args =
+            build_qemu_display_args(&cfg, true, Some(5905), None, true, false, false).unwrap();
+        assert!(args
+            .iter()
+            .any(|a| a == "virtio-vga,xres=1456,yres=914,edid=on"));
     }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DisplayScalingMode, DisplaySessionTicket } from "../api/types";
+import { computeTargetViewportResolution } from "../utils/displayResolutions";
 import {
   keyboardCodeToXtScancode,
   keyboardEventToKeysym,
@@ -15,8 +16,10 @@ interface VmConsoleCanvasProps {
   fullscreen: boolean;
   releaseShortcut: string;
   clipboardEnabled: boolean;
-  requestedPreset: { width: number; height: number; nonce: number } | null;
+  requestedPreset: { width: number; height: number; force?: boolean; nonce: number } | null;
   onTelemetry: (t: RfbTelemetry) => void;
+  onViewportChange?: (width: number, height: number) => void;
+  onResizeDispatched?: (width: number, height: number, isManual: boolean) => void;
   onInputCaptureChange: (captured: boolean) => void;
   onClipboardFromGuest: (text: string) => void;
   onClientReady: (client: RfbClient | null) => void;
@@ -32,6 +35,8 @@ export function VmConsoleCanvas({
   clipboardEnabled,
   requestedPreset,
   onTelemetry,
+  onViewportChange,
+  onResizeDispatched,
   onInputCaptureChange,
   onClipboardFromGuest,
   onClientReady,
@@ -51,15 +56,29 @@ export function VmConsoleCanvas({
   const pendingPointerRef = useRef<{ x: number; y: number; mask: number } | null>(null);
   const pointerRafRef = useRef<number | null>(null);
   const clipboardEnabledRef = useRef(clipboardEnabled);
-  const callbacksRef = useRef({ onTelemetry, onClipboardFromGuest, onClientReady });
+  const callbacksRef = useRef({
+    onTelemetry,
+    onViewportChange,
+    onResizeDispatched,
+    onClipboardFromGuest,
+    onClientReady,
+  });
+  const autoResyncCountRef = useRef(0);
+  const lastAutoTargetKeyRef = useRef("");
 
   useEffect(() => {
     clipboardEnabledRef.current = clipboardEnabled;
   }, [clipboardEnabled]);
 
   useEffect(() => {
-    callbacksRef.current = { onTelemetry, onClipboardFromGuest, onClientReady };
-  }, [onTelemetry, onClipboardFromGuest, onClientReady]);
+    callbacksRef.current = {
+      onTelemetry,
+      onViewportChange,
+      onResizeDispatched,
+      onClipboardFromGuest,
+      onClientReady,
+    };
+  }, [onTelemetry, onViewportChange, onResizeDispatched, onClipboardFromGuest, onClientReady]);
 
   // Connect RFB client to local authenticated WebSocket proxy
   useEffect(() => {
@@ -119,7 +138,11 @@ export function VmConsoleCanvas({
       const w = Math.floor(rect.width);
       const h = Math.floor(rect.height);
       if (w >= 100 && h >= 100) {
-        setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+        setViewportSize((prev) => {
+          if (prev.width === w && prev.height === h) return prev;
+          callbacksRef.current.onViewportChange?.(w, h);
+          return { width: w, height: h };
+        });
       }
     };
 
@@ -129,14 +152,21 @@ export function VmConsoleCanvas({
     return () => obs.disconnect();
   }, [fullscreen]);
 
-  // Explicit preset resolution request (1080p / 1440p QHD / 4K UHD)
+  // Explicit preset or custom resolution request (supports force re-sync for XFCE/X11)
   useEffect(() => {
     if (!requestedPreset || !clientRef.current) return;
-    clientRef.current.requestGuestResolution(requestedPreset.width, requestedPreset.height);
+    const res = clientRef.current.requestGuestResolution(
+      requestedPreset.width,
+      requestedPreset.height,
+      Boolean(requestedPreset.force)
+    );
+    if (res.sent) {
+      callbacksRef.current.onResizeDispatched?.(res.width, res.height, true);
+    }
   }, [requestedPreset]);
 
-  // Debounced Automatic Guest Resolution Resize via RFB SetDesktopSize.
-  // Deliberately does NOT depend on `guestSize` so it never oscillates or overrides presets!
+  // Debounced Automatic Guest Resolution Resize via RFB SetDesktopSize (8-pixel EDID-aligned).
+  // Uses a 320ms settle debounce so XFCE/Xorg isn't flooded during window drag.
   useEffect(() => {
     if (
       scalingMode !== "auto_resize_guest" ||
@@ -148,16 +178,74 @@ export function VmConsoleCanvas({
       return;
     }
 
-    const dpr = hidpiEnabled ? window.devicePixelRatio || 1 : 1;
-    const targetW = Math.round(viewportSize.width * dpr);
-    const targetH = Math.round(viewportSize.height * dpr);
+    const dpr = window.devicePixelRatio || 1;
+    const target = computeTargetViewportResolution(
+      viewportSize.width,
+      viewportSize.height,
+      hidpiEnabled,
+      dpr
+    );
+    const key = `${target.width}x${target.height}`;
+    if (lastAutoTargetKeyRef.current !== key) {
+      lastAutoTargetKeyRef.current = key;
+      autoResyncCountRef.current = 0;
+    }
 
     const timer = window.setTimeout(() => {
-      clientRef.current?.requestGuestResolution(targetW, targetH);
-    }, 220);
+      const res = clientRef.current?.requestGuestResolution(target.width, target.height, false);
+      if (res?.sent) {
+        callbacksRef.current.onResizeDispatched?.(res.width, res.height, false);
+      }
+    }, 320);
 
     return () => window.clearTimeout(timer);
   }, [scalingMode, hidpiEnabled, extDesktopSupported, viewportSize.width, viewportSize.height]);
+
+  // Smart boot/login settle re-sync: when a guest transitions through UEFI -> Kernel KMS ->
+  // LightDM -> XFCE login and resets to a different mode while Auto-Fit is active, gently
+  // re-assert the aligned viewport resolution (strictly capped at 3 retries per viewport size
+  // so it can never oscillate).
+  useEffect(() => {
+    if (
+      scalingMode !== "auto_resize_guest" ||
+      !extDesktopSupported ||
+      viewportSize.width < 100 ||
+      viewportSize.height < 100 ||
+      !clientRef.current
+    ) {
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const target = computeTargetViewportResolution(
+      viewportSize.width,
+      viewportSize.height,
+      hidpiEnabled,
+      dpr
+    );
+    const mismatch =
+      Math.abs(guestSize.width - target.width) > 8 ||
+      Math.abs(guestSize.height - target.height) > 8;
+    if (!mismatch || autoResyncCountRef.current >= 3) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      autoResyncCountRef.current += 1;
+      const res = clientRef.current?.requestGuestResolution(target.width, target.height, true);
+      if (res?.sent) {
+        callbacksRef.current.onResizeDispatched?.(res.width, res.height, false);
+      }
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [
+    guestSize.width,
+    guestSize.height,
+    scalingMode,
+    hidpiEnabled,
+    extDesktopSupported,
+    viewportSize.width,
+    viewportSize.height,
+  ]);
 
   // Compute clean CSS canvas dimensions from current viewport + guest resolution
   const dpr = window.devicePixelRatio || 1;
@@ -181,13 +269,13 @@ export function VmConsoleCanvas({
     }
   }
 
-  // Only enable `image-rendering: pixelated` when mapping 1:1 (or exact integer) to avoid
-  // jagged text distortion during fractional downscaling!
+  // Only enable `image-rendering: pixelated` on exact physical 1:1 pixel mapping — never during
+  // fractional Windows DPI scaling (125% / 150% / 175%) where nearest-neighbor blurs/jags fonts!
   const isOneToOnePhysical =
     canvasCssSize !== null &&
     Math.abs(canvasCssSize.w * dpr - guestSize.width) <= 2 &&
     Math.abs(canvasCssSize.h * dpr - guestSize.height) <= 2;
-  const applyPixelCrisp = crispPixels && (scalingMode === "native_one_to_one" || isOneToOnePhysical);
+  const applyPixelCrisp = crispPixels && isOneToOnePhysical;
 
   // Keyboard capture & reliable release shortcut (keyed by physical e.code so Shift+Key
   // release ordering never leaves shifted keys stuck down in the guest!)
