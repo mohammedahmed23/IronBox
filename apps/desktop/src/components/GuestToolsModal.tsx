@@ -1,7 +1,7 @@
-import { Check, Copy, ExternalLink, Wrench } from "lucide-react";
-import { useState } from "react";
+import { Check, Copy, ExternalLink, Eye, EyeOff, Lock, Wrench } from "lucide-react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { VmWithStatus } from "../api/types";
+import type { ShareSessionTicket, VmWithStatus } from "../api/types";
 
 interface GuestToolsModalProps {
   vm: VmWithStatus;
@@ -12,8 +12,30 @@ interface GuestToolsModalProps {
 
 export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestToolsModalProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [shareTicket, setShareTicket] = useState<ShareSessionTicket | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+
   const isWindows = ["windows10", "windows11", "windows_server"].includes(vm.config.os_profile);
   const sharePort = vm.runtime.share_port;
+
+  useEffect(() => {
+    if (!sharePort) {
+      setShareTicket(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getShareSession(vm.config.id)
+      .then((t) => {
+        if (!cancelled) setShareTicket(t);
+      })
+      .catch(() => {
+        if (!cancelled) setShareTicket(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vm.config.id, sharePort]);
 
   const linuxInstallCmd =
     vm.config.os_profile === "fedora"
@@ -22,11 +44,11 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
       ? "sudo pacman -S --noconfirm spice-vdagent qemu-guest-agent && sudo systemctl enable --now spice-vdagentd qemu-guest-agent"
       : "sudo apt update && sudo apt install -y spice-vdagent qemu-guest-agent && sudo systemctl enable --now qemu-guest-agent";
 
-  async function copyText(id: string, text: string) {
+  async function copyText(id: string, text: string, label = "Copied to clipboard.") {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      notify("success", "Copied command to clipboard.");
+      notify("success", label);
       window.setTimeout(() => setCopiedId(null), 2000);
     } catch {
       notify("error", "Clipboard write failed.");
@@ -35,7 +57,7 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
 
   return (
     <div className="modal-backdrop">
-      <div className="modal-card stack" style={{ maxWidth: 620 }}>
+      <div className="modal-card stack" style={{ maxWidth: 640 }}>
         <div className="row" style={{ gap: 12 }}>
           <div
             style={{
@@ -116,7 +138,7 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
             <div>
               <button
                 className="btn btn-sm btn-primary"
-                onClick={() => copyText("linux-cmd", linuxInstallCmd)}
+                onClick={() => copyText("linux-cmd", linuxInstallCmd, "Copied install command.")}
               >
                 {copiedId === "linux-cmd" ? <Check size={13} /> : <Copy size={13} />}
                 {copiedId === "linux-cmd" ? "Copied!" : "Copy Install Command"}
@@ -128,7 +150,7 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
         {sharePort && (
           <div
             style={{
-              padding: "12px 14px",
+              padding: "13px 14px",
               borderRadius: "var(--radius-sm)",
               background: "var(--bg-input)",
               border: "1px solid var(--border-subtle)",
@@ -136,27 +158,105 @@ export function GuestToolsModal({ vm, onAttachIso, onClose, notify }: GuestTools
             }}
             className="stack"
           >
-            <strong>Host ↔ Guest Shared Folders (Live on this VM)</strong>
-            <div style={{ color: "var(--text-secondary)" }}>
-              Open inside the guest browser or file manager (NAT gateway{" "}
-              <span className="mono">10.0.2.2</span>):
+            <div className="row" style={{ gap: 6 }}>
+              <Lock size={14} color="var(--emerald)" />
+              <strong>Authenticated Host ↔ Guest Shared Folders (Per-VM Session)</strong>
             </div>
-            <div className="row-wrap" style={{ justifyContent: "space-between" }}>
+            <div style={{ color: "var(--text-secondary)" }}>
+              Protected with a unique 128-bit per-VM session password and strict browser-origin
+              isolation. Open inside this guest (NAT gateway <span className="mono">10.0.2.2</span>):
+            </div>
+            <div className="row-wrap" style={{ justifyContent: "space-between", gap: 8 }}>
               <span className="mono" style={{ color: "var(--accent)" }}>
-                http://10.0.2.2:{sharePort}/
+                {shareTicket?.http_url ?? `http://10.0.2.2:${sharePort}/`}
               </span>
               <button
                 className="btn btn-sm"
-                onClick={() => copyText("share-url", `http://10.0.2.2:${sharePort}/`)}
+                onClick={() =>
+                  copyText(
+                    "share-url",
+                    shareTicket?.http_url ?? `http://10.0.2.2:${sharePort}/`,
+                    "Copied share URL."
+                  )
+                }
               >
                 {copiedId === "share-url" ? <Check size={12} /> : <Copy size={12} />} Copy URL
               </button>
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {isWindows
-                ? `Windows Drive Mount: net use Z: http://10.0.2.2:${sharePort}\\dropzone`
-                : `Linux Files Mount: dav://10.0.2.2:${sharePort}/dropzone`}
-            </div>
+
+            {shareTicket && (
+              <>
+                <div
+                  className="row-wrap"
+                  style={{
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="mono" style={{ fontSize: 12 }}>
+                    User: <strong>{shareTicket.username}</strong> · Password:{" "}
+                    <strong>
+                      {showPassword ? shareTicket.password : "••••••••••••••••"}
+                    </strong>
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setShowPassword((v) => !v)}
+                      title={showPassword ? "Hide password" : "Reveal session password"}
+                    >
+                      {showPassword ? <EyeOff size={12} /> : <Eye size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        copyText("share-pw", shareTicket.password, "Copied session password.")
+                      }
+                    >
+                      {copiedId === "share-pw" ? <Check size={12} /> : <Copy size={12} />} Copy
+                      Password
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  {isWindows ? (
+                    <div className="row-wrap" style={{ justifyContent: "space-between", gap: 8 }}>
+                      <span className="mono">
+                        net use Z: http://10.0.2.2:{sharePort}\dropzone /user:
+                        {shareTicket.username} &lt;password&gt;
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() =>
+                          copyText(
+                            "win-mount",
+                            shareTicket.windows_mount_cmd,
+                            "Copied authenticated Windows mount command."
+                          )
+                        }
+                      >
+                        {copiedId === "win-mount" ? <Check size={12} /> : <Copy size={12} />} Copy
+                        Mount Cmd
+                      </button>
+                    </div>
+                  ) : (
+                    <span>
+                      Linux Files Mount:{" "}
+                      <span className="mono">{shareTicket.webdav_url}</span> (prompted for session
+                      password)
+                    </span>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 

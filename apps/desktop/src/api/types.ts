@@ -209,6 +209,16 @@ export interface DisplaySessionTicket {
   protocol: string;
 }
 
+export interface ShareSessionTicket {
+  vm_id: string;
+  port: number;
+  username: string;
+  password: string;
+  http_url: string;
+  webdav_url: string;
+  windows_mount_cmd: string;
+}
+
 export interface DisplayOptionEvaluation {
   name: string;
   windows_host_status: string;

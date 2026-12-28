@@ -18,5 +18,5 @@ pub use host_adapters::{
 };
 pub use pcap::{PcapCaptureStatus, PcapCaptureWriter};
 pub use qemu_net::{build_qemu_nic_args, ResolvedNicEndpoints};
-pub use share_server::SharedFolderServerManager;
+pub use share_server::{ShareSessionTicket, SharedFolderServerManager};
 pub use switch::{IsolatedSwitchManager, SwitchMetrics};

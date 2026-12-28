@@ -63,6 +63,7 @@ pub fn run() {
             commands::transfer_file_to_vm,
             commands::open_virtio_win_download,
             commands::get_display_session,
+            commands::get_share_session,
             commands::get_display_architecture,
             commands::list_display_backends,
             commands::check_windows11_readiness,

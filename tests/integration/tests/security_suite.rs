@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use qemu_backend::{
     build_qemu_command, push_file_via_guest_agent, query_guest_agent, FirmwarePaths, QemuDiscovery,
     QmpClient,
@@ -341,6 +342,191 @@ async fn raw_http(port: u16, payload: &[u8]) -> String {
     String::from_utf8_lossy(&resp).into_owned()
 }
 
+fn basic_auth(user: &str, pass: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    format!("Authorization: Basic {encoded}")
+}
+
+#[tokio::test]
+async fn sec_webdav_enforces_session_auth_cross_vm_isolation_and_browser_origin_guards() {
+    let outer = tempdir().unwrap();
+    let vm_a_dir = outer.path().join("vm-a");
+    let vm_b_dir = outer.path().join("vm-b");
+    std::fs::create_dir_all(&vm_a_dir).unwrap();
+    std::fs::create_dir_all(&vm_b_dir).unwrap();
+    std::fs::write(vm_a_dir.join("classified.txt"), b"VM_A_SECRET_DATA").unwrap();
+    std::fs::write(vm_a_dir.join("evil.html"), b"<script>alert(1)</script>").unwrap();
+    std::fs::write(vm_a_dir.join("evil.svg"), b"<svg onload=alert(1)/>").unwrap();
+
+    let mgr = SharedFolderServerManager::new();
+    let ticket_a = mgr
+        .start_for_vm(
+            "vm-a",
+            vec![SharedFolderConfig {
+                id: "s-a".into(),
+                name: "vault".into(),
+                host_path: vm_a_dir.clone(),
+                read_only: false,
+                auto_mount: true,
+            }],
+        )
+        .await
+        .unwrap();
+    let ticket_b = mgr
+        .start_for_vm(
+            "vm-b",
+            vec![SharedFolderConfig {
+                id: "s-b".into(),
+                name: "scratch".into(),
+                host_path: vm_b_dir.clone(),
+                read_only: false,
+                auto_mount: true,
+            }],
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(
+        ticket_a.password, ticket_b.password,
+        "Each VM must receive a unique CSPRNG session password"
+    );
+    assert_eq!(ticket_a.password.len(), 32);
+
+    let port_a = ticket_a.port;
+    let host_a = format!("Host: 127.0.0.1:{port_a}");
+    let valid_auth_a = basic_auth(&ticket_a.username, &ticket_a.password);
+    let valid_auth_b = basic_auth(&ticket_b.username, &ticket_b.password);
+
+    // 1. Unauthenticated access MUST fail with 401 across EVERY HTTP method (zero info leak)
+    for req in [
+        format!("GET / HTTP/1.1\r\n{host_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n\r\n"),
+        format!("HEAD /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n\r\n"),
+        format!("OPTIONS / HTTP/1.1\r\n{host_a}\r\n\r\n"),
+        format!("PROPFIND / HTTP/1.1\r\n{host_a}\r\nDepth: 1\r\n\r\n"),
+        format!("PUT /vault/pwn.txt HTTP/1.1\r\n{host_a}\r\nContent-Length: 3\r\n\r\npwn"),
+        format!("POST /vault/pwn.txt HTTP/1.1\r\n{host_a}\r\nContent-Length: 3\r\n\r\npwn"),
+        format!("MKCOL /vault/dir HTTP/1.1\r\n{host_a}\r\n\r\n"),
+        format!("DELETE /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n\r\n"),
+    ] {
+        let resp = raw_http(port_a, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "Expected 401 for unauthenticated '{req}', got '{resp}'"
+        );
+        assert!(resp.contains("WWW-Authenticate: Basic"));
+        assert!(!resp.contains("VM_A_SECRET_DATA"));
+        assert!(!resp.contains("vault"));
+    }
+    assert!(vm_a_dir.join("classified.txt").exists());
+    assert!(!vm_a_dir.join("pwn.txt").exists());
+
+    // 2. Wrong user, wrong pass, malformed Basic, wrong Bearer, query-string secret, AND VM B's token -> ALL 401
+    let bad_auth_requests = [
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n{}\r\n\r\n",
+            basic_auth("admin", &ticket_a.password)
+        ),
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n{}\r\n\r\n",
+            basic_auth(&ticket_a.username, "wrongpassword")
+        ),
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nAuthorization: Basic !!!notbase64!!!\r\n\r\n"
+        ),
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nAuthorization: Bearer wrongtoken\r\n\r\n"
+        ),
+        format!(
+            "GET /vault/classified.txt?token={} HTTP/1.1\r\n{host_a}\r\n\r\n",
+            ticket_a.password
+        ),
+        // Cross-VM isolation: VM B's legitimate credentials MUST NOT unlock VM A's share server!
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\n{valid_auth_b}\r\n\r\n"
+        ),
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nAuthorization: Bearer {}\r\n\r\n",
+            ticket_b.password
+        ),
+    ];
+    for req in &bad_auth_requests {
+        let resp = raw_http(port_a, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "Expected 401 for bad/cross-VM auth, got '{resp}'"
+        );
+        assert!(!resp.contains("VM_A_SECRET_DATA"));
+    }
+
+    // 3. DNS Rebinding & Missing/Duplicate Host headers -> 403/400 EVEN WITH valid auth
+    for req in [
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\nHost: evil.rebind.attacker:{port_a}\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\nHost: 192.168.1.50:{port_a}\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n{valid_auth_a}\r\n\r\n"),
+    ] {
+        let resp = raw_http(port_a, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Expected 403 for bad Host header, got '{resp}'"
+        );
+        assert!(!resp.contains("VM_A_SECRET_DATA"));
+    }
+
+    // 4. Browser Cross-Origin CSRF & Fetch Metadata attacks -> 403 EVEN WITH valid auth
+    for req in [
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nOrigin: https://evil.com\r\n{valid_auth_a}\r\n\r\n"),
+        format!("PUT /vault/csrf.txt HTTP/1.1\r\n{host_a}\r\nOrigin: https://evil.com\r\n{valid_auth_a}\r\nContent-Length: 4\r\n\r\ncsrf"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nOrigin: null\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nOrigin: http://127.0.0.1:9999\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nSec-Fetch-Site: cross-site\r\n{valid_auth_a}\r\n\r\n"),
+        format!("GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nSec-Fetch-Site: same-site\r\n{valid_auth_a}\r\n\r\n"),
+    ] {
+        let resp = raw_http(port_a, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Expected 403 for cross-origin/cross-site request, got '{resp}'"
+        );
+        assert!(!resp.contains("VM_A_SECRET_DATA"));
+        assert!(!resp.to_ascii_lowercase().contains("access-control-allow-origin"));
+    }
+    assert!(!vm_a_dir.join("csrf.txt").exists());
+
+    // 5. Same-origin authenticated browser request succeeds AND enforces strict response security headers
+    let ok_same_origin = raw_http(
+        port_a,
+        format!(
+            "GET /vault/classified.txt HTTP/1.1\r\n{host_a}\r\nOrigin: http://127.0.0.1:{port_a}\r\nSec-Fetch-Site: same-origin\r\n{valid_auth_a}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(ok_same_origin.starts_with("HTTP/1.1 200"));
+    assert!(ok_same_origin.contains("X-Content-Type-Options: nosniff"));
+    assert!(ok_same_origin.contains("Cross-Origin-Resource-Policy: same-origin"));
+    assert!(ok_same_origin.contains("X-Frame-Options: DENY"));
+    assert!(ok_same_origin.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+    assert!(ok_same_origin.ends_with("VM_A_SECRET_DATA"));
+
+    // 6. Stored-XSS defense on uploaded .html and .svg files: forced download + sandboxed CSP + octet-stream
+    for active_file in ["evil.html", "evil.svg"] {
+        let resp = raw_http(
+            port_a,
+            format!("GET /vault/{active_file} HTTP/1.1\r\n{host_a}\r\n{valid_auth_a}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"));
+        assert!(resp.contains("Content-Type: application/octet-stream"));
+        assert!(resp.contains("Content-Disposition: attachment"));
+        assert!(resp.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+    }
+
+    mgr.stop_for_vm("vm-a").await;
+    mgr.stop_for_vm("vm-b").await;
+}
+
 #[tokio::test]
 async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_bypass() {
     let outer = tempdir().unwrap();
@@ -352,7 +538,7 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     std::fs::write(ro_dir.join("readme.txt"), b"public-ro").unwrap();
 
     let mgr = SharedFolderServerManager::new();
-    let port = mgr
+    let ticket = mgr
         .start_for_vm(
             "vm-sec-dav",
             vec![
@@ -374,15 +560,20 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
         )
         .await
         .unwrap();
+    let port = ticket.port;
+    let host = format!("Host: 127.0.0.1:{port}");
+    let auth = basic_auth(&ticket.username, &ticket.password);
 
-    // 4a. Traversal, encoded traversal, backslash, ADS, NUL byte -> ALL 403 Forbidden
+    // 4a. Traversal, encoded traversal, backslash, ADS, NUL byte -> ALL 403 Forbidden (even when authenticated!)
     for req in [
-        "GET /rw/../host-secret.txt HTTP/1.1\r\nHost: x\r\n\r\n",
-        "GET /rw/%2e%2e/host-secret.txt HTTP/1.1\r\nHost: x\r\n\r\n",
-        "GET /rw/..%5chost-secret.txt HTTP/1.1\r\nHost: x\r\n\r\n",
-        "PUT /rw/file.txt%3Ahidden HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na",
-        "GET /rw/file%00.txt HTTP/1.1\r\nHost: x\r\n\r\n",
-        "DELETE /rw/ HTTP/1.1\r\nHost: x\r\n\r\n",
+        format!("GET /rw/../host-secret.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
+        format!("GET /rw/%2e%2e/host-secret.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
+        format!("GET /rw/..%5chost-secret.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
+        format!(
+            "PUT /rw/file.txt%3Ahidden HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 1\r\n\r\na"
+        ),
+        format!("GET /rw/file%00.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
+        format!("DELETE /rw/ HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
     ] {
         let resp = raw_http(port, req.as_bytes()).await;
         assert!(
@@ -393,12 +584,12 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     }
     assert!(rw_dir.exists());
 
-    // 4b. Read-only share rejects every mutating HTTP verb
+    // 4b. Read-only share rejects every mutating HTTP verb (even when authenticated!)
     for req in [
-        "PUT /ro/pwn.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\npwn",
-        "POST /ro/pwn.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\npwn",
-        "MKCOL /ro/newdir HTTP/1.1\r\nHost: x\r\n\r\n",
-        "DELETE /ro/readme.txt HTTP/1.1\r\nHost: x\r\n\r\n",
+        format!("PUT /ro/pwn.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 3\r\n\r\npwn"),
+        format!("POST /ro/pwn.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 3\r\n\r\npwn"),
+        format!("MKCOL /ro/newdir HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
+        format!("DELETE /ro/readme.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n"),
     ] {
         let resp = raw_http(port, req.as_bytes()).await;
         assert!(
@@ -412,7 +603,7 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     // 4c. Directory overwrite -> 409 Conflict
     let dir_put = raw_http(
         port,
-        b"PUT /rw/ HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc",
+        format!("PUT /rw/ HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 3\r\n\r\nabc").as_bytes(),
     )
     .await;
     assert!(dir_put.starts_with("HTTP/1.1 409"));
@@ -427,7 +618,10 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     // 4e. Oversized Content-Length (>256 MiB) -> 413 without allocating 256 MiB
     let huge_cl = raw_http(
         port,
-        b"PUT /rw/huge.bin HTTP/1.1\r\nHost: x\r\nContent-Length: 999999999\r\n\r\n",
+        format!(
+            "PUT /rw/huge.bin HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 999999999\r\n\r\n"
+        )
+        .as_bytes(),
     )
     .await;
     assert!(huge_cl.starts_with("HTTP/1.1 413"));
@@ -435,14 +629,18 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     // 4f. Invalid & conflicting Content-Length (request smuggling) -> 400
     let bad_cl = raw_http(
         port,
-        b"PUT /rw/a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: notanumber\r\n\r\n",
+        format!("PUT /rw/a.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: notanumber\r\n\r\n")
+            .as_bytes(),
     )
     .await;
     assert!(bad_cl.starts_with("HTTP/1.1 400"));
 
     let dup_cl = raw_http(
         port,
-        b"PUT /rw/a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+        format!(
+            "PUT /rw/a.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+        )
+        .as_bytes(),
     )
     .await;
     assert!(dup_cl.starts_with("HTTP/1.1 400"));
@@ -450,7 +648,10 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     // 4g. Truncated body on premature EOF -> 400 and file NOT written
     let trunc = raw_http(
         port,
-        b"PUT /rw/partial.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nhello",
+        format!(
+            "PUT /rw/partial.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 100\r\n\r\nhello"
+        )
+        .as_bytes(),
     )
     .await;
     assert!(trunc.starts_with("HTTP/1.1 400"));
@@ -465,7 +666,11 @@ async fn sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_by
     }
     drop(conns);
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let ok_after = raw_http(port, b"GET /ro/readme.txt HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let ok_after = raw_http(
+        port,
+        format!("GET /ro/readme.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n").as_bytes(),
+    )
+    .await;
     assert!(ok_after.ends_with("public-ro"));
 
     mgr.stop_for_vm("vm-sec-dav").await;
@@ -976,8 +1181,9 @@ async fn sec_live_whpx_vm_exposes_zero_non_loopback_ports_and_no_cli_secrets() {
         );
     }
 
-    // Verify VNC session password & WS bearer token NEVER appear in QEMU/system logs!
+    // Verify VNC session password, WS bearer token & WebDAV share password NEVER appear in logs!
     let ws_token = ticket.ws_url.split("token=").nth(1).unwrap();
+    let share_ticket = runtime.share_ticket(&vm.id).await.unwrap();
     let logs = runtime.get_logs(&vm.id).await;
     for log in &logs {
         assert!(
@@ -988,7 +1194,26 @@ async fn sec_live_whpx_vm_exposes_zero_non_loopback_ports_and_no_cli_secrets() {
             !log.message.contains(ws_token),
             "SECURITY VIOLATION: WS bearer token leaked into VM log!"
         );
+        assert!(
+            !log.message.contains(&share_ticket.password),
+            "SECURITY VIOLATION: WebDAV share password leaked into VM log!"
+        );
     }
+
+    // Verify live VM's WebDAV share port rejects unauthenticated requests with 401
+    let unauth_live = raw_http(
+        share_ticket.port,
+        format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            share_ticket.port
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        unauth_live.starts_with("HTTP/1.1 401"),
+        "Live VM shared folder server MUST reject unauthenticated requests"
+    );
 
     runtime.force_stop(&vm.id).await.unwrap();
     switches.shutdown_switch("net-cyber-lab").await;

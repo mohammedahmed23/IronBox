@@ -25,7 +25,7 @@ use vm_display::{
 };
 use vm_network::{
     bridged_networking_guidance, discover_host_tap_adapters, BridgedGuidance, HostNetworkAdapter,
-    PcapCaptureStatus, SwitchMetrics,
+    PcapCaptureStatus, ShareSessionTicket, SwitchMetrics,
 };
 use vm_security::{
     validate_iso_path, validate_safe_identifier, validate_usb_hex_id, AuditEntry, AuditEventType,
@@ -1126,6 +1126,18 @@ pub async fn get_display_session(
         .display_ticket(&vm_id)
         .await
         .ok_or_else(|| "No active embedded display session for this VM. Start the VM in Embedded Display mode first.".into())
+}
+
+#[tauri::command]
+pub async fn get_share_session(
+    state: State<'_, AppState>,
+    vm_id: String,
+) -> Result<ShareSessionTicket, String> {
+    state
+        .runtime
+        .share_ticket(&vm_id)
+        .await
+        .ok_or_else(|| "No active shared-folder server for this VM. Start the VM first.".into())
 }
 
 #[tauri::command]

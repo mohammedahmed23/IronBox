@@ -156,7 +156,7 @@ export function VmConsolePage({
               } else if (res.dropzone_url) {
                 notify(
                   "success",
-                  `Dropped '${res.filename}' into VM Dropzone (${res.dropzone_url}).`
+                  `Dropped '${res.filename}' into VM Dropzone (${res.dropzone_url} — open Tools for session password).`
                 );
               } else {
                 notify("success", `Dropped '${res.filename}' into VM Dropzone.`);
@@ -272,7 +272,7 @@ export function VmConsolePage({
       } else if (res.dropzone_url) {
         notify(
           "success",
-          `Copied '${res.filename}' to VM Dropzone! Open ${res.dropzone_url} inside the guest.`
+          `Copied '${res.filename}' to VM Dropzone! Open ${res.dropzone_url} inside the guest (see Tools for session password).`
         );
       } else {
         notify("success", `Copied '${res.filename}' into VM Dropzone shared folder.`);

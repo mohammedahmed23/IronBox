@@ -8,13 +8,14 @@ This document summarizes the three-round internal code audit and automated adver
 - Tauri 2 host IPC commands, CSP (`tauri.conf.json`), and capabilities (`capabilities/default.json`)
 - React/TypeScript frontend and clean-room RFB 3.8 protocol parser
 
-## Verified Security Controls (11/11 Live Penetration Tests Passing)
+## Verified Security Controls (12/12 Live Penetration Tests Passing)
 
 | Test | Attack Surface | Verified Defenses |
 | --- | --- | --- |
 | `sec_path_jail_blocks_traversal_ads_reserved_names_and_sensitive_host_dirs` | Host filesystem boundaries | Rejects `..`, NTFS ADS (`:stream`), Windows reserved device names (`CON`, `NUL`, `AUX`, `COM1`, `LPT9`), NUL/control bytes, `.exe` ISOs, root drives (`C:\`), OS dirs (`%SystemRoot%`, `Program Files`), IronBox's internal metadata dir (`%LOCALAPPDATA%\IronBox`), and unconfirmed VM directory deletion. |
 | `sec_qemu_argv_injection_and_secret_redaction` | Process spawning & CLI args | Escapes commas (`,,`) in QEMU key=value options (VM name, disk paths, TAP interfaces), rejects newlines/NULs, validates USB VID/PID hex, blocks non-loopback/privileged/duplicate port forwards and non-unicast MACs, redacts `SecretString`, never puts VNC passwords on `argv`. |
 | `sec_display_ws_proxy_blocks_unauthenticated_and_forged_tokens` | Display WebSocket proxy | Rejects missing, empty, wrong, truncated, extended, and duplicate-query-param tokens (`401`); enforces constant-time comparison on 64-hex CSPRNG bearer tokens. |
+| `sec_webdav_enforces_session_auth_cross_vm_isolation_and_browser_origin_guards` | Shared folder auth, cross-VM isolation & browser origins | Enforces per-VM 128-bit CSPRNG Basic/Bearer auth across ALL HTTP verbs (`401` + `WWW-Authenticate: Basic`), rejects query-string tokens and cross-VM credentials, blocks DNS-rebinding `Host` headers and cross-origin `Origin` / `Sec-Fetch-Site` browser requests (`403`, zero permissive CORS), and sandboxes `.html`/`.svg` downloads (`CSP: default-src 'none'; sandbox` + `Content-Disposition: attachment`). |
 | `sec_webdav_share_server_resists_traversal_smuggling_dos_and_readonly_bypass` | Embedded WebDAV server | Blocks `../`, `%2e%2e`, `..%5c`, `%3A` ADS, `%00`, share-root `DELETE` (`403`), dir `PUT` (`409`), read-only `PUT`/`POST`/`MKCOL`/`DELETE` (`403`), `>64 KiB` header bombs (`431`), `>256 MiB` uploads (`413`), invalid/conflicting `Content-Length` (`400`), truncated EOF uploads (`400`), and 70-socket connection floods (`64`-conn semaphore + `15s` timeouts). |
 | `sec_hostile_guest_qga_oom_and_timeout_resilience` | Untrusted guest QGA socket | Bounded line reader caps guest QGA responses at `1 MiB` (blocks unterminated OOM streams) and rejects `\0` in guest paths. |
 | `sec_hostile_qmp_event_flood_and_oversized_line_protection` | QMP JSON-RPC client | Caps skipped async events at `64` and single QMP lines at `4 MiB`. |

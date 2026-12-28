@@ -18,7 +18,9 @@ use vm_core::{
     VmConfig, VmRuntimeStatus, VmState,
 };
 use vm_display::{DisplayProxyManager, DisplaySessionTicket};
-use vm_network::{IsolatedSwitchManager, ResolvedNicEndpoints, SharedFolderServerManager};
+use vm_network::{
+    IsolatedSwitchManager, ResolvedNicEndpoints, ShareSessionTicket, SharedFolderServerManager,
+};
 use vm_security::{ProcessJobGuard, SecretString};
 use vm_storage::calculate_disks_actual_bytes;
 
@@ -202,7 +204,8 @@ impl VmRuntimeManager {
             .share_servers
             .start_for_vm(&vm.id, active_shares)
             .await
-            .ok();
+            .ok()
+            .map(|t| t.port);
 
         // Allocate guaranteed-unique ephemeral local loopback ports for QMP, Display, QGA, and Serial
         let mut used_ports = std::collections::HashSet::new();
@@ -860,6 +863,10 @@ impl VmRuntimeManager {
 
     pub async fn share_port_of(&self, vm_id: &str) -> Option<u16> {
         self.share_servers.port_of(vm_id).await
+    }
+
+    pub async fn share_ticket(&self, vm_id: &str) -> Option<ShareSessionTicket> {
+        self.share_servers.get_ticket(vm_id).await
     }
 
     pub async fn status_of(&self, vm: &VmConfig) -> VmRuntimeStatus {

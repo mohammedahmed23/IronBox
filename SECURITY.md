@@ -40,10 +40,11 @@ All VM configurations, API parameters, filenames, and user-selected media paths 
 
 ## 3. Management, Display & Secret Protection
 
-- **Loopback-Only Control & Display Endpoints:**
+- **Loopback-Only Control, Display & Shared Folder Endpoints:**
   - QMP binds exclusively to `tcp:127.0.0.1:<ephemeral_port>,server=on,wait=off`.
   - QEMU VNC binds exclusively to `127.0.0.1:<display_num>,password=on`.
   - The WebSocket display proxy binds exclusively to `127.0.0.1:<ephemeral_port>` and verifies `peer.ip().is_loopback()`.
+  - Each VM's embedded WebDAV Shared Folder server binds exclusively to `127.0.0.1:<ephemeral_port>`, requires a **unique per-VM 128-bit CSPRNG session password** (`Authorization: Basic` or `Bearer`, constant-time verified across all HTTP methods including `OPTIONS`/`PROPFIND`, never accepted in URL query strings) so other local processes or guests cannot access a VM's shares, enforces strict **`Host`** validation against DNS rebinding, rejects cross-origin **`Origin`** and **`Sec-Fetch-Site`** browser requests (preventing CSRF / drive-by localhost attacks), and sandboxes active file downloads (`.html`, `.svg`, `.js`, `.xml`) with `Content-Security-Policy: default-src 'none'; sandbox` + `Content-Disposition: attachment`.
 - **No Secrets on Command Line:**
   - Per-session VNC passwords are generated from the OS CSPRNG (`getrandom`) and injected dynamically via QMP `set_password` after startup — never passed on process `argv` where local tools (`wmic`, Process Explorer) could inspect them.
   - WebSocket upgrade tokens are 32-byte CSPRNG hex secrets verified in constant time (`constant_time_eq`).

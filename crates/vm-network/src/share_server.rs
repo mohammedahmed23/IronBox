@@ -4,22 +4,54 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, warn};
 use vm_core::SharedFolderConfig;
-use vm_security::{ensure_loopback_ip, validate_path_within_root};
+use vm_security::{constant_time_eq, ensure_loopback_ip, validate_path_within_root, SecretString};
 
 use crate::error::NetworkError;
 
 const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per single HTTP PUT/POST
 const MAX_CONCURRENT_CONNS: usize = 64;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(50);
+const SHARE_USERNAME: &str = "ironbox";
+
+const COMMON_SECURITY_HEADERS: &str = "\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Cross-Origin-Resource-Policy: same-origin\r\n\
+Referrer-Policy: no-referrer\r\n\
+Cache-Control: no-store\r\n";
+
+/// Authenticated per-VM shared folder session ticket returned over trusted local Tauri IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareSessionTicket {
+    pub vm_id: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub http_url: String,
+    pub webdav_url: String,
+    pub windows_mount_cmd: String,
+}
+
+struct ShareAuthContext {
+    port: u16,
+    username: String,
+    password: SecretString,
+    folders: Vec<SharedFolderConfig>,
+}
 
 struct ActiveShareServer {
     port: u16,
+    username: String,
+    password: SecretString,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -27,7 +59,11 @@ struct ActiveShareServer {
 ///
 /// Security model:
 /// - Listens strictly on `127.0.0.1:<ephemeral_port>` (reachable from QEMU NAT guests at `http://10.0.2.2:<port>/`)
-/// - Requires zero administrator privileges and zero host firewall modifications
+/// - Enforces mandatory per-VM 128-bit CSPRNG session authentication (`Authorization: Basic` or `Bearer`)
+///   validated in constant time across ALL HTTP methods so other local processes or guests cannot access shares
+/// - Enforces strict `Host` header validation against DNS rebinding and strict `Origin` + `Sec-Fetch-Site`
+///   validation against cross-origin browser CSRF / drive-by localhost attacks
+/// - Applies strict `CSP` sandboxing and `Content-Disposition: attachment` on active web file downloads
 /// - Jails every requested path strictly inside the configured host share root via canonical validation
 /// - Enforces `read_only` shares strictly (`403 Forbidden` on PUT/POST/MKCOL/DELETE)
 #[derive(Default)]
@@ -44,15 +80,22 @@ impl SharedFolderServerManager {
         &self,
         vm_id: &str,
         folders: Vec<SharedFolderConfig>,
-    ) -> Result<u16, NetworkError> {
+    ) -> Result<ShareSessionTicket, NetworkError> {
         self.stop_for_vm(vm_id).await;
 
         let bind_ip = ensure_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))?;
         let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?;
         let port = listener.local_addr()?.port();
+        let username = SHARE_USERNAME.to_string();
+        let password = SecretString::random_hex(16)?;
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let shared = Arc::new(folders);
+        let ctx = Arc::new(ShareAuthContext {
+            port,
+            username: username.clone(),
+            password: password.clone(),
+            folders,
+        });
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         tokio::spawn(async move {
@@ -74,10 +117,10 @@ impl SharedFolderServerManager {
                                     warn!("Shared folder server reached max concurrent connections ({MAX_CONCURRENT_CONNS}); shedding load.");
                                     continue;
                                 };
-                                let f = Arc::clone(&shared);
+                                let c = Arc::clone(&ctx);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    if let Err(e) = handle_http_connection(stream, f, port).await {
+                                    if let Err(e) = handle_http_connection(stream, c).await {
                                         debug!("Shared folder HTTP connection closed: {e}");
                                     }
                                 });
@@ -92,15 +135,28 @@ impl SharedFolderServerManager {
             }
         });
 
-        self.servers
-            .lock()
-            .await
-            .insert(vm_id.to_string(), ActiveShareServer { port, shutdown_tx });
-        Ok(port)
+        let ticket = build_share_ticket(vm_id, port, &username, &password);
+        self.servers.lock().await.insert(
+            vm_id.to_string(),
+            ActiveShareServer {
+                port,
+                username,
+                password,
+                shutdown_tx,
+            },
+        );
+        Ok(ticket)
     }
 
     pub async fn port_of(&self, vm_id: &str) -> Option<u16> {
         self.servers.lock().await.get(vm_id).map(|s| s.port)
+    }
+
+    pub async fn get_ticket(&self, vm_id: &str) -> Option<ShareSessionTicket> {
+        let guard = self.servers.lock().await;
+        guard
+            .get(vm_id)
+            .map(|s| build_share_ticket(vm_id, s.port, &s.username, &s.password))
     }
 
     pub async fn stop_for_vm(&self, vm_id: &str) {
@@ -110,12 +166,104 @@ impl SharedFolderServerManager {
     }
 }
 
+fn build_share_ticket(
+    vm_id: &str,
+    port: u16,
+    username: &str,
+    password: &SecretString,
+) -> ShareSessionTicket {
+    let pw = password.expose();
+    ShareSessionTicket {
+        vm_id: vm_id.to_string(),
+        port,
+        username: username.to_string(),
+        password: pw.to_string(),
+        http_url: format!("http://10.0.2.2:{port}/"),
+        webdav_url: format!("dav://{username}@10.0.2.2:{port}/dropzone"),
+        windows_mount_cmd: format!(
+            "net use Z: http://10.0.2.2:{port}\\dropzone /user:{username} {pw}"
+        ),
+    }
+}
+
+/// Validates the HTTP `Host` header strictly against loopback & QEMU SLIRP gateway hosts
+/// to prevent DNS-rebinding attacks from external hostnames pointing at `127.0.0.1`.
+fn is_allowed_host_header(host: &str, port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}")
+        || lower == "127.0.0.1"
+        || lower == format!("localhost:{port}")
+        || lower == "localhost"
+        || lower == format!("10.0.2.2:{port}")
+        || lower == "10.0.2.2"
+        || lower == format!("[::1]:{port}")
+        || lower == "[::1]"
+}
+
+/// Validates browser `Origin` headers strictly to the exact bound loopback/SLIRP origin
+/// so cross-origin web pages (including `Origin: null` and other localhost ports) are blocked.
+fn is_allowed_origin_header(origin: &str, port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower == format!("http://127.0.0.1:{port}")
+        || lower == format!("http://localhost:{port}")
+        || lower == format!("http://10.0.2.2:{port}")
+        || lower == format!("http://[::1]:{port}")
+}
+
+/// Validates browser Fetch Metadata `Sec-Fetch-Site` header to reject cross-site & same-site
+/// drive-by requests from other origins/ports.
+fn is_allowed_sec_fetch_site(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower == "same-origin" || lower == "none"
+}
+
+/// Verifies per-VM session authentication via RFC 7617 `Authorization: Basic` or
+/// `Authorization: Bearer` using constant-time byte comparison.
+fn verify_authorization(
+    auth_header: Option<&str>,
+    expected_user: &str,
+    expected_pass: &SecretString,
+) -> bool {
+    let Some(raw) = auth_header.map(str::trim) else {
+        return false;
+    };
+    let Some((scheme, rest)) = raw.split_once(' ') else {
+        return false;
+    };
+    let cred = rest.trim();
+    if cred.is_empty() {
+        return false;
+    }
+
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return constant_time_eq(cred.as_bytes(), expected_pass.expose().as_bytes());
+    }
+
+    if scheme.eq_ignore_ascii_case("basic") {
+        let Ok(decoded_bytes) = base64::engine::general_purpose::STANDARD.decode(cred) else {
+            return false;
+        };
+        let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
+            return false;
+        };
+        let Some((user, pass)) = decoded.split_once(':') else {
+            return false;
+        };
+        let user_ok = constant_time_eq(user.as_bytes(), expected_user.as_bytes());
+        let pass_ok = constant_time_eq(pass.as_bytes(), expected_pass.expose().as_bytes());
+        return user_ok && pass_ok;
+    }
+
+    false
+}
+
 async fn handle_http_connection(
     mut stream: TcpStream,
-    folders: Arc<Vec<SharedFolderConfig>>,
-    port: u16,
+    ctx: Arc<ShareAuthContext>,
 ) -> Result<(), NetworkError> {
     let _ = stream.set_nodelay(true);
+    let port = ctx.port;
+    let folders = &ctx.folders;
 
     // Read HTTP request header (bounded to 64 KiB and 15s total deadline against Slowloris)
     let mut raw = Vec::with_capacity(4096);
@@ -184,41 +332,122 @@ async fn handle_http_connection(
 
     let mut content_length: Option<usize> = None;
     let mut depth = "1".to_string();
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == "content-length" {
-                let Ok(parsed) = val.parse::<usize>() else {
-                    write_simple_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        "text/plain",
-                        b"Invalid Content-Length header",
-                    )
-                    .await?;
-                    return Ok(());
-                };
-                if let Some(prev) = content_length {
-                    if prev != parsed {
+            match key.as_str() {
+                "content-length" => {
+                    let Ok(parsed) = val.parse::<usize>() else {
                         write_simple_response(
                             &mut stream,
                             "400 Bad Request",
                             "text/plain",
-                            b"Conflicting duplicate Content-Length headers",
+                            b"Invalid Content-Length header",
+                        )
+                        .await?;
+                        return Ok(());
+                    };
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            write_simple_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                "text/plain",
+                                b"Conflicting duplicate Content-Length headers",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                    content_length = Some(parsed);
+                }
+                "depth" => depth = val.to_string(),
+                "host" => {
+                    if host_header.is_some() {
+                        write_simple_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"Duplicate Host header",
                         )
                         .await?;
                         return Ok(());
                     }
+                    host_header = Some(val.to_string());
                 }
-                content_length = Some(parsed);
-            } else if key == "depth" {
-                depth = val.to_string();
+                "origin" => origin_header = Some(val.to_string()),
+                "sec-fetch-site" => sec_fetch_site = Some(val.to_string()),
+                "authorization" => auth_header = Some(val.to_string()),
+                _ => {}
             }
         }
     }
-    let content_length = content_length.unwrap_or(0);
 
+    // 1. Anti-DNS-Rebinding: enforce strict loopback / QEMU SLIRP Host header
+    let Some(ref host_val) = host_header else {
+        write_simple_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            b"Missing Host header",
+        )
+        .await?;
+        return Ok(());
+    };
+    if !is_allowed_host_header(host_val, port) {
+        warn!("Rejected shared folder request with disallowed Host header: '{host_val}'");
+        write_simple_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            b"Disallowed Host header",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 2. Browser Cross-Origin / CSRF Protection: validate Origin & Sec-Fetch-Site headers
+    if let Some(ref origin) = origin_header {
+        if !is_allowed_origin_header(origin, port) {
+            warn!("Rejected cross-origin shared folder request from Origin: '{origin}'");
+            write_simple_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"Cross-origin request rejected",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    if let Some(ref fetch_site) = sec_fetch_site {
+        if !is_allowed_sec_fetch_site(fetch_site) {
+            warn!("Rejected shared folder request with Sec-Fetch-Site: '{fetch_site}'");
+            write_simple_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"Cross-site browser request rejected",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    // 3. Mandatory Per-VM Session Authentication across ALL HTTP verbs (including OPTIONS/PROPFIND)
+    if !verify_authorization(auth_header.as_deref(), &ctx.username, &ctx.password) {
+        tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+        write_unauthorized_response(&mut stream).await?;
+        return Ok(());
+    }
+
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_UPLOAD_BYTES {
         write_simple_response(
             &mut stream,
@@ -265,20 +494,25 @@ async fn handle_http_connection(
     let decoded = percent_decode(path_only);
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 200 OK\r\n\
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\n\
             DAV: 1, 2\r\n\
             MS-Author-Via: DAV\r\n\
             Allow: OPTIONS, GET, HEAD, PUT, POST, DELETE, PROPFIND, MKCOL\r\n\
+            {COMMON_SECURITY_HEADERS}\
             Content-Length: 0\r\n\
-            Connection: close\r\n\r\n";
+            Connection: close\r\n\r\n"
+        );
         stream.write_all(resp.as_bytes()).await?;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
         return Ok(());
     }
 
     let trimmed = decoded.trim_matches('/');
     if trimmed.is_empty() {
         if method == "PROPFIND" {
-            let xml = build_root_propfind_xml(&folders);
+            let xml = build_root_propfind_xml(folders);
             write_simple_response(
                 &mut stream,
                 "207 Multi-Status",
@@ -287,14 +521,8 @@ async fn handle_http_connection(
             )
             .await?;
         } else {
-            let html = build_root_html(&folders, port);
-            write_simple_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-            )
-            .await?;
+            let html = build_root_html(folders, port, &ctx.username);
+            write_html_response(&mut stream, &html, method == "HEAD").await?;
         }
         return Ok(());
     }
@@ -365,27 +593,24 @@ async fn handle_http_connection(
         "GET" | "HEAD" => {
             if resolved.is_dir() {
                 let html = build_dir_html(folder, rel_sub, &resolved);
-                if method == "HEAD" {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        html.len()
-                    );
-                    stream.write_all(hdr.as_bytes()).await?;
-                } else {
-                    write_simple_response(
-                        &mut stream,
-                        "200 OK",
-                        "text/html; charset=utf-8",
-                        html.as_bytes(),
-                    )
-                    .await?;
-                }
+                write_html_response(&mut stream, &html, method == "HEAD").await?;
             } else if resolved.is_file() {
                 let meta = tokio::fs::metadata(&resolved).await?;
                 let len = meta.len();
-                let ctype = guess_content_type(&resolved);
+                let (ctype, force_download) = safe_file_content_type(&resolved);
+                let disp = if force_download {
+                    "Content-Disposition: attachment\r\n"
+                } else {
+                    ""
+                };
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n\
+                    Content-Type: {ctype}\r\n\
+                    {disp}\
+                    Content-Security-Policy: default-src 'none'; sandbox\r\n\
+                    {COMMON_SECURITY_HEADERS}\
+                    Content-Length: {len}\r\n\
+                    Connection: close\r\n\r\n"
                 );
                 stream.write_all(hdr.as_bytes()).await?;
                 if method == "GET" {
@@ -399,6 +624,8 @@ async fn handle_http_connection(
                         stream.write_all(&buf[..n]).await?;
                     }
                 }
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
             } else {
                 write_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not found")
                     .await?;
@@ -508,23 +735,10 @@ async fn handle_http_connection(
     Ok(())
 }
 
-async fn write_simple_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-) -> Result<(), NetworkError> {
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(hdr.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
+async fn finish_and_drain(stream: &mut TcpStream) {
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
-    // Drain briefly so Windows TCP sends a clean FIN instead of RST when rejecting early (e.g., 431/413).
+    // Drain briefly so Windows TCP sends a clean FIN instead of RST when rejecting early (e.g., 401/403/431/413).
     let mut sink = [0u8; 4096];
     let _ = tokio::time::timeout(Duration::from_millis(25), async {
         for _ in 0..8 {
@@ -535,6 +749,66 @@ async fn write_simple_response(
         }
     })
     .await;
+}
+
+async fn write_unauthorized_response(stream: &mut TcpStream) -> Result<(), NetworkError> {
+    let body = b"Authentication required";
+    let hdr = format!(
+        "HTTP/1.1 401 Unauthorized\r\n\
+        WWW-Authenticate: Basic realm=\"IronBox Shared Folders\", charset=\"UTF-8\"\r\n\
+        Content-Type: text/plain\r\n\
+        {COMMON_SECURITY_HEADERS}\
+        Content-Length: {}\r\n\
+        Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(body).await?;
+    finish_and_drain(stream).await;
+    Ok(())
+}
+
+async fn write_html_response(
+    stream: &mut TcpStream,
+    html: &str,
+    head_only: bool,
+) -> Result<(), NetworkError> {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\n\
+        Content-Type: text/html; charset=utf-8\r\n\
+        Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\
+        {COMMON_SECURITY_HEADERS}\
+        Content-Length: {}\r\n\
+        Connection: close\r\n\r\n",
+        html.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(html.as_bytes()).await?;
+    }
+    finish_and_drain(stream).await;
+    Ok(())
+}
+
+async fn write_simple_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), NetworkError> {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\n\
+        Content-Type: {content_type}\r\n\
+        {COMMON_SECURITY_HEADERS}\
+        Content-Length: {}\r\n\
+        Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    finish_and_drain(stream).await;
     Ok(())
 }
 
@@ -594,7 +868,10 @@ fn html_escape(s: &str) -> String {
     xml_escape(s).replace('\'', "&#39;")
 }
 
-fn guess_content_type(path: &Path) -> &'static str {
+/// Returns `(Content-Type, force_attachment)` — active web document types (`.html`, `.svg`,
+/// `.js`, `.xml`) are always forced to `application/octet-stream` + `Content-Disposition: attachment`
+/// alongside `CSP: default-src 'none'; sandbox` to prevent Stored XSS inside the share origin.
+fn safe_file_content_type(path: &Path) -> (&'static str, bool) {
     match path
         .extension()
         .and_then(|s| s.to_str())
@@ -602,19 +879,21 @@ fn guess_content_type(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("txt") | Some("log") | Some("md") | Some("rs") | Some("py") | Some("sh") => {
-            "text/plain; charset=utf-8"
+            ("text/plain; charset=utf-8", false)
         }
-        Some("json") => "application/json",
-        Some("html") | Some("htm") => "text/html; charset=utf-8",
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("pdf") => "application/pdf",
-        _ => "application/octet-stream",
+        Some("json") => ("application/json", false),
+        Some("png") => ("image/png", false),
+        Some("jpg") | Some("jpeg") => ("image/jpeg", false),
+        Some("pdf") => ("application/pdf", false),
+        Some("html") | Some("htm") | Some("xhtml") | Some("svg") | Some("js") | Some("mjs")
+        | Some("xml") => ("application/octet-stream", true),
+        _ => ("application/octet-stream", false),
     }
 }
 
-fn build_root_html(folders: &[SharedFolderConfig], port: u16) -> String {
+fn build_root_html(folders: &[SharedFolderConfig], port: u16, username: &str) -> String {
     let mut rows = String::new();
+    let user_esc = html_escape(username);
     for f in folders {
         let badge = if f.read_only {
             "Read-Only"
@@ -622,8 +901,9 @@ fn build_root_html(folders: &[SharedFolderConfig], port: u16) -> String {
             "Read / Write"
         };
         let name = html_escape(&f.name);
+        let enc = percent_encode_segment(&f.name);
         rows.push_str(&format!(
-            "<li><a href=\"/{name}/\">{name}</a> <span class=\"tag\">{badge}</span> — <code>dav://10.0.2.2:{port}/{name}</code></li>"
+            "<li><a href=\"/{enc}/\">{name}</a> <span class=\"tag\">{badge}</span> — <code>dav://{user_esc}@10.0.2.2:{port}/{enc}</code></li>"
         ));
     }
     if rows.is_empty() {
@@ -633,7 +913,7 @@ fn build_root_html(folders: &[SharedFolderConfig], port: u16) -> String {
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>IronBox Shared Folders</title>\
         <style>body{{font-family:system-ui,sans-serif;background:#0f141e;color:#e2e8f0;max-width:780px;margin:40px auto;padding:0 20px}}a{{color:#38bdf8}}.tag{{background:#1e293b;padding:2px 8px;border-radius:999px;font-size:12px}}code{{background:#1e293b;padding:2px 6px;border-radius:4px}}</style></head>\
         <body><h1>IronBox Host Shared Folders</h1>\
-        <p>Mount natively via WebDAV (Ubuntu Files: <code>dav://10.0.2.2:{port}/&lt;share&gt;</code> · Windows: <code>net use Z: http://10.0.2.2:{port}\\&lt;share&gt;</code>) or browse below:</p>\
+        <p>Authenticated session active. Mount via WebDAV (Linux Files: <code>dav://{user_esc}@10.0.2.2:{port}/&lt;share&gt;</code> · Windows: <code>net use Z: http://10.0.2.2:{port}\\&lt;share&gt; /user:{user_esc} &lt;password&gt;</code>) or browse below:</p>\
         <ul>{rows}</ul></body></html>"
     )
 }
@@ -692,7 +972,7 @@ fn build_dir_html(folder: &SharedFolderConfig, rel_sub: &str, dir_path: &Path) -
             <script>async function u(){{const inp=document.getElementById('f');if(!inp.files[0])return;\
             const file=inp.files[0];document.getElementById('st').textContent='Uploading...';\
             const base={js_prefix};\
-            const r=await fetch(base+'/'+encodeURIComponent(file.name),{{method:'PUT',body:file}});\
+            const r=await fetch(base+'/'+encodeURIComponent(file.name),{{method:'PUT',credentials:'same-origin',body:file}});\
             document.getElementById('st').textContent=r.ok?'Done! Reloading...':'Failed ('+r.status+')';\
             if(r.ok)location.reload();}}</script></div>"
         )
@@ -711,8 +991,9 @@ fn build_root_propfind_xml(folders: &[SharedFolderConfig]) -> String {
     );
     for f in folders {
         let name = xml_escape(&f.name);
+        let enc = percent_encode_segment(&f.name);
         resp.push_str(&format!(
-            "<D:response><D:href>/{name}/</D:href><D:propstat><D:prop><D:displayname>{name}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            "<D:response><D:href>/{enc}/</D:href><D:propstat><D:prop><D:displayname>{name}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         ));
     }
     resp.push_str("</D:multistatus>");
@@ -785,20 +1066,26 @@ mod tests {
 
     async fn http_req(port: u16, req: &[u8]) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(req).await.unwrap();
+        let _ = s.write_all(req).await;
+        let _ = s.shutdown().await;
         let mut resp = Vec::new();
         s.read_to_end(&mut resp).await.unwrap();
         String::from_utf8_lossy(&resp).into_owned()
     }
 
+    fn basic_auth_header(user: &str, pass: &str) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        format!("Authorization: Basic {encoded}")
+    }
+
     #[tokio::test]
-    async fn webdav_share_server_enforces_jail_readonly_and_put_get_roundtrip() {
+    async fn webdav_share_server_enforces_auth_origin_jail_and_readonly_roundtrip() {
         let rw_dir = tempdir().unwrap();
         let ro_dir = tempdir().unwrap();
         std::fs::write(ro_dir.path().join("note.txt"), b"hello-ro").unwrap();
 
         let mgr = SharedFolderServerManager::new();
-        let port = mgr
+        let ticket = mgr
             .start_for_vm(
                 "vm-share-test",
                 vec![
@@ -820,11 +1107,40 @@ mod tests {
             )
             .await
             .unwrap();
+        let port = ticket.port;
+        let auth = basic_auth_header(&ticket.username, &ticket.password);
+        let host = format!("Host: 127.0.0.1:{port}");
 
-        // 1. PUT into writable share succeeds and writes on host
+        // 0. Unauthenticated requests MUST be rejected with 401 across all verbs
+        let unauth = http_req(
+            port,
+            format!("GET /readonly/note.txt HTTP/1.1\r\n{host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+        assert!(unauth.contains("WWW-Authenticate: Basic"));
+        assert!(!unauth.contains("hello-ro"));
+
+        // Cross-origin browser request rejected with 403 even WITH valid auth
+        let xorigin = http_req(
+            port,
+            format!("GET /readonly/note.txt HTTP/1.1\r\n{host}\r\nOrigin: https://evil.com\r\n{auth}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(xorigin.starts_with("HTTP/1.1 403"));
+
+        // DNS rebinding Host rejected with 403 even WITH valid auth
+        let rebind = http_req(
+            port,
+            format!("GET /readonly/note.txt HTTP/1.1\r\nHost: evil.attacker.com:{port}\r\n{auth}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(rebind.starts_with("HTTP/1.1 403"));
+
+        // 1. Authenticated PUT into writable share succeeds and writes on host
         let put_resp = http_req(
             port,
-            b"PUT /exchange/hello.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nworld",
+            format!("PUT /exchange/hello.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 5\r\n\r\nworld").as_bytes(),
         )
         .await;
         assert!(put_resp.starts_with("HTTP/1.1 201"));
@@ -833,17 +1149,23 @@ mod tests {
             "world"
         );
 
-        // 2. GET from read-only share succeeds; PUT into read-only share is 403 Forbidden
+        // 2. Bearer auth works on GET from read-only share; PUT into read-only share is 403
         let get_ro = http_req(
             port,
-            b"GET /readonly/note.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!(
+                "GET /readonly/note.txt HTTP/1.1\r\n{host}\r\nAuthorization: Bearer {}\r\n\r\n",
+                ticket.password
+            )
+            .as_bytes(),
         )
         .await;
         assert!(get_ro.ends_with("hello-ro"));
+        assert!(get_ro.contains("X-Content-Type-Options: nosniff"));
+        assert!(get_ro.contains("Cross-Origin-Resource-Policy: same-origin"));
 
         let put_ro = http_req(
             port,
-            b"PUT /readonly/evil.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nhack",
+            format!("PUT /readonly/evil.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 4\r\n\r\nhack").as_bytes(),
         )
         .await;
         assert!(put_ro.starts_with("HTTP/1.1 403"));
@@ -851,7 +1173,7 @@ mod tests {
         // 3. Traversal attempt is strictly blocked
         let trav = http_req(
             port,
-            b"GET /readonly/../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!("GET /readonly/../secret.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(trav.starts_with("HTTP/1.1 403"));
@@ -859,16 +1181,17 @@ mod tests {
         // 4. DELETE on share root is strictly blocked (regression test for Windows \\?\ prefix)
         let del_root = http_req(
             port,
-            b"DELETE /exchange/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!("DELETE /exchange/ HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(del_root.starts_with("HTTP/1.1 403"));
         assert!(rw_dir.path().exists());
 
-        // 5. PUT onto a directory returns 409 Conflict instead of dropping connection
+        // 5. PUT onto a directory returns 409 Conflict
         let put_dir = http_req(
             port,
-            b"PUT /exchange/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc",
+            format!("PUT /exchange/ HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 3\r\n\r\nabc")
+                .as_bytes(),
         )
         .await;
         assert!(put_dir.starts_with("HTTP/1.1 409"));
@@ -877,7 +1200,8 @@ mod tests {
         std::fs::write(ro_dir.path().join("my report #1.txt"), b"spaced-ok").unwrap();
         let dav = http_req(
             port,
-            b"PROPFIND /readonly/ HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\n\r\n",
+            format!("PROPFIND /readonly/ HTTP/1.1\r\n{host}\r\n{auth}\r\nDepth: 1\r\n\r\n")
+                .as_bytes(),
         )
         .await;
         assert!(dav.starts_with("HTTP/1.1 207"));
@@ -886,7 +1210,8 @@ mod tests {
 
         let get_spaced = http_req(
             port,
-            b"GET /readonly/my%20report%20%231.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!("GET /readonly/my%20report%20%231.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n")
+                .as_bytes(),
         )
         .await;
         assert!(get_spaced.ends_with("spaced-ok"));

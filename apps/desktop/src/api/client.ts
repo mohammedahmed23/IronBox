@@ -25,6 +25,7 @@ import type {
   OsGuestProfileId,
   OvaExportResult,
   PcapCaptureStatus,
+  ShareSessionTicket,
   SnapshotCapabilityReport,
   SnapshotRecord,
   SwitchMetrics,
@@ -115,6 +116,7 @@ export const api = {
 
   // Display & Extensions
   getDisplaySession: (vmId: string) => call<DisplaySessionTicket>("get_display_session", { vmId }),
+  getShareSession: (vmId: string) => call<ShareSessionTicket>("get_share_session", { vmId }),
   getDisplayArchitecture: () => call<DisplayArchitectureEvaluation>("get_display_architecture"),
   listDisplayBackends: () => call<DisplayBackendDescriptor[]>("list_display_backends"),
   checkWindows11Readiness: (vmId: string) =>
