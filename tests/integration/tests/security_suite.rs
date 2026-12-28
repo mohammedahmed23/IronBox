@@ -16,8 +16,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use vm_core::profiles::{build_vm_from_profile, CreateVmRequest};
 use vm_core::{
-    validate_vm_config, AppPreferences, BackendKind, FirmwareMode, MetadataStore, NetworkMode,
-    OsGuestProfileId, PortForwardRule, SharedFolderConfig, UsbPassthroughRule,
+    validate_vm_config, BackendKind, FirmwareMode, NetworkMode, OsGuestProfileId, PortForwardRule,
+    SharedFolderConfig, UsbPassthroughRule,
 };
 use vm_display::DisplayProxyManager;
 use vm_network::{
@@ -29,9 +29,7 @@ use vm_security::{
     validate_port_forward, validate_safe_identifier, validate_shared_folder_path,
     validate_usb_hex_id, AuditEventType, AuditLogger, AuditOutcome, SafeCommandSpec, SecretString,
 };
-use vm_storage::{
-    create_qcow2_disk, delete_vm_directory_safely, inspect_ova_or_ovf, parse_vbox_file,
-};
+use vm_storage::{delete_vm_directory_safely, inspect_ova_or_ovf, parse_vbox_file};
 
 // ---------------------------------------------------------------------------
 // 1. Path Jail, NTFS ADS, Reserved Device Names & Sensitive Host Directories
@@ -871,6 +869,9 @@ fn sec_tauri_csp_and_capabilities_hardening_check() {
 #[cfg(windows)]
 #[tokio::test]
 async fn sec_live_whpx_vm_exposes_zero_non_loopback_ports_and_no_cli_secrets() {
+    use vm_core::{AppPreferences, MetadataStore};
+    use vm_storage::create_qcow2_disk;
+
     let dir = tempdir().unwrap();
     let prefs = AppPreferences {
         vm_storage_dir: dir.path().to_path_buf(),
