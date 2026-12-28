@@ -5,6 +5,7 @@
 **IronBox — Fast, security-engineered desktop virtualization for Windows.**
 
 [![CI](https://github.com/mohammedahmed23/IronBox/actions/workflows/ci.yml/badge.svg)](https://github.com/mohammedahmed23/IronBox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mohammedahmed23/IronBox?display_name=tag&color=38bdf8)](https://github.com/mohammedahmed23/IronBox/releases/latest)
 [![Rust](https://img.shields.io/badge/rust-1.78%2B-orange.svg)](https://www.rust-lang.org/)
 [![Tauri 2](https://img.shields.io/badge/tauri-2.x-24C8DB.svg)](https://v2.tauri.app/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -62,6 +63,9 @@ Measured **live** on Windows 11 Pro (Build 26300) · Intel Core i7-14650HX (16C/
 ## Quick Start
 
 See [BUILDING.md](BUILDING.md) for full Windows 11 and Linux instructions.
+
+### Download Prebuilt Installer (Windows 11 x64)
+Download **`IronBox_0.1.0_x64-setup.exe`** (or `.msi` / portable `.exe` + `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/mohammedahmed23/IronBox/releases/latest) page.
 
 ### Prerequisites (Windows 11)
 1. Enable Windows Hypervisor Platform (elevated PowerShell, then reboot):
