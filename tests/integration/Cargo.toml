@@ -1,0 +1,24 @@
+[package]
+name = "ironbox-integration-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+qemu-backend.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+vm-core.workspace = true
+vm-display.workspace = true
+vm-network.workspace = true
+vm-security.workspace = true
+vm-storage.workspace = true

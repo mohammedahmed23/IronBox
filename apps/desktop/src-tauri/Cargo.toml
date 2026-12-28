@@ -1,0 +1,39 @@
+[package]
+name = "ironbox-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "IronBox Windows-first desktop virtualization platform"
+
+[lib]
+name = "ironbox_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+bundled-sqlite = ["vm-core/bundled-sqlite"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+qemu-backend.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+vm-core = { path = "../../../crates/vm-core", default-features = false }
+vm-display.workspace = true
+vm-network.workspace = true
+vm-security.workspace = true
+vm-storage.workspace = true

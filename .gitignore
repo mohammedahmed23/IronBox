@@ -1,0 +1,30 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Node / Frontend
+/apps/desktop/node_modules
+/apps/desktop/dist
+/apps/desktop/.vite
+/apps/desktop/coverage
+
+# Tauri build artifacts
+/apps/desktop/src-tauri/target
+/apps/desktop/src-tauri/gen
+
+# Runtime VM data / logs / scratch / local benchmark dumps
+/benchmark-results
+*.qcow2
+*.raw
+*.iso
+*.fd
+*.log
+*.jsonl
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+.DS_Store
+Thumbs.db

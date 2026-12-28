@@ -1,0 +1,31 @@
+﻿{
+    "timestamp":  "2026-12-27T15:41:30.6628230-08:00",
+    "host_os":  "Microsoft Windows 11 Pro Build 26300",
+    "cpu":  "Intel(R) Core(TM) i7-14650HX",
+    "qemu_version":  "QEMU emulator version 11.2.0 (v11.2.0-12142-g6a538989ad)",
+    "config":  {
+                   "ram_mb":  4096,
+                   "vcpus":  4,
+                   "iterations":  5
+               },
+    "whpx_startup_to_qmp_ms":  [
+                                   585,
+                                   519,
+                                   523,
+                                   519,
+                                   515
+                               ],
+    "whpx_startup_median_ms":  519,
+    "qemu_working_set_mb":  [
+                                74.9,
+                                75.8,
+                                75.3,
+                                76.6,
+                                76.2
+                            ],
+    "qemu_img_bench":  {
+                           "seq_64k_read":  "Sending 4096 read requests, 65536 bytes each, 8 in parallel (starting at offset 0, step size 65536)\r\nRun completed in 0.749 seconds.",
+                           "seq_64k_write":  "Sending 4096 write requests, 65536 bytes each, 8 in parallel (starting at offset 0, step size 65536)\r\nRun completed in 0.163 seconds.",
+                           "rand_4k_read":  "Sending 8192 read requests, 4096 bytes each, 16 in parallel (starting at offset 0, step size 4096)\r\nRun completed in 0.074 seconds."
+                       }
+}

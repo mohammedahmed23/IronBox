@@ -1,0 +1,19 @@
+[package]
+name = "vm-display"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+vm-core = { path = "../vm-core", default-features = false }
+vm-security.workspace = true

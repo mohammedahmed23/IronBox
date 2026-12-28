@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vm-security",
+    "crates/vm-core",
+    "crates/vm-storage",
+    "crates/vm-network",
+    "crates/vm-display",
+    "crates/qemu-backend",
+    "apps/desktop/src-tauri",
+    "tests/integration",
+]
+default-members = [
+    "crates/vm-security",
+    "crates/vm-core",
+    "crates/vm-storage",
+    "crates/vm-network",
+    "crates/vm-display",
+    "crates/qemu-backend",
+    "tests/integration",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+license = "Apache-2.0"
+authors = ["IronBox Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+futures-util = "0.3"
+getrandom = "0.2"
+hex = "0.4"
+rusqlite = { version = "0.32" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.32"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tokio-tungstenite = "0.24"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
+vm-security = { path = "crates/vm-security" }
+vm-core = { path = "crates/vm-core" }
+vm-storage = { path = "crates/vm-storage" }
+vm-network = { path = "crates/vm-network" }
+vm-display = { path = "crates/vm-display" }
+qemu-backend = { path = "crates/qemu-backend" }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
