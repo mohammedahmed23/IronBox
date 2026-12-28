@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +19,8 @@ const MIN_ETHERNET_FRAME_BYTES: usize = 14;
 const MAX_ETHERNET_FRAME_BYTES: usize = 16_384;
 const PORT_CHANNEL_CAPACITY: usize = 256;
 const MAX_SWITCH_PORTS: usize = 128;
+const MAX_MACS_PER_PORT: usize = 64;
+const MAX_TOTAL_MACS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwitchMetrics {
@@ -43,6 +46,7 @@ struct SwitchState {
     next_port_id: AtomicU64,
     ports: RwLock<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
     mac_table: RwLock<HashMap<[u8; 6], u64>>,
+    port_mac_order: Mutex<HashMap<u64, VecDeque<[u8; 6]>>>,
     frames_forwarded: AtomicU64,
     bytes_forwarded: AtomicU64,
     frames_dropped: AtomicU64,
@@ -96,13 +100,31 @@ impl SwitchState {
         dst_mac.copy_from_slice(&frame[0..6]);
         src_mac.copy_from_slice(&frame[6..12]);
 
-        // Learn source MAC if unicast.
-        if (src_mac[0] & 0x01) == 0 {
+        // Learn source MAC if unicast, enforcing a strict per-port quota so a MAC-flooding
+        // attacker on one port can never evict victim VMs' MAC entries on other ports.
+        if (src_mac[0] & 0x01) == 0 && src_mac != [0u8; 6] {
+            let mut order_map = self.port_mac_order.lock().await;
             let mut mac_table = self.mac_table.write().await;
-            if mac_table.len() > 4096 {
-                mac_table.clear();
+            let prev_port = mac_table.get(&src_mac).copied();
+            if prev_port != Some(src_port) {
+                if let Some(old_port) = prev_port {
+                    if let Some(old_q) = order_map.get_mut(&old_port) {
+                        old_q.retain(|m| *m != src_mac);
+                    }
+                }
+                let port_q = order_map.entry(src_port).or_default();
+                while port_q.len() >= MAX_MACS_PER_PORT {
+                    if let Some(evicted) = port_q.pop_front() {
+                        if mac_table.get(&evicted) == Some(&src_port) {
+                            mac_table.remove(&evicted);
+                        }
+                    }
+                }
+                if mac_table.len() < MAX_TOTAL_MACS || mac_table.contains_key(&src_mac) {
+                    mac_table.insert(src_mac, src_port);
+                    port_q.push_back(src_mac);
+                }
             }
-            mac_table.insert(src_mac, src_port);
         }
 
         let is_broadcast_or_multicast = (dst_mac[0] & 0x01) != 0;
@@ -165,6 +187,7 @@ impl SwitchState {
 
     async fn remove_port(&self, port_id: u64) {
         self.ports.write().await.remove(&port_id);
+        self.port_mac_order.lock().await.remove(&port_id);
         self.mac_table
             .write()
             .await
@@ -226,6 +249,7 @@ impl IsolatedSwitchManager {
             next_port_id: AtomicU64::new(1),
             ports: RwLock::new(HashMap::new()),
             mac_table: RwLock::new(HashMap::new()),
+            port_mac_order: Mutex::new(HashMap::new()),
             frames_forwarded: AtomicU64::new(0),
             bytes_forwarded: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
@@ -237,8 +261,8 @@ impl IsolatedSwitchManager {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -250,11 +274,12 @@ impl IsolatedSwitchManager {
                                     continue;
                                 }
                                 let port_state = Arc::clone(&accept_state);
-                                tokio::spawn(handle_switch_port(stream, port_state));
+                                let port_shutdown = shutdown_rx.clone();
+                                tokio::spawn(handle_switch_port(stream, port_state, port_shutdown));
                             }
                             Err(e) => {
                                 warn!("Isolated switch accept error: {e}");
-                                break;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
@@ -340,14 +365,30 @@ impl IsolatedSwitchManager {
     }
 
     pub async fn shutdown_switch(&self, network_id: &str) {
-        let mut guard = self.switches.lock().await;
-        if let Some(inst) = guard.remove(network_id) {
+        let removed = self.switches.lock().await.remove(network_id);
+        if let Some(inst) = removed {
             let _ = inst.shutdown_tx.send(true);
+            inst.state.ports.write().await.clear();
+            inst.state.mac_table.write().await.clear();
+            inst.state.port_mac_order.lock().await.clear();
+            // Flush & close any active PCAP writer deterministically
+            let _ = inst.state.pcap.lock().await.take();
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let ids: Vec<String> = self.switches.lock().await.keys().cloned().collect();
+        for id in ids {
+            self.shutdown_switch(&id).await;
         }
     }
 }
 
-async fn handle_switch_port(stream: TcpStream, state: Arc<SwitchState>) {
+async fn handle_switch_port(
+    stream: TcpStream,
+    state: Arc<SwitchState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let _ = stream.set_nodelay(true);
     let port_id = state.next_port_id.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PORT_CHANNEL_CAPACITY);
@@ -382,7 +423,16 @@ async fn handle_switch_port(stream: TcpStream, state: Arc<SwitchState>) {
 
     let mut len_buf = [0u8; 4];
     loop {
-        if reader.read_exact(&mut len_buf).await.is_err() {
+        let read_len_res = tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            r = reader.read_exact(&mut len_buf) => r,
+        };
+        if read_len_res.is_err() {
             break;
         }
         let frame_len = u32::from_be_bytes(len_buf) as usize;
@@ -391,7 +441,16 @@ async fn handle_switch_port(stream: TcpStream, state: Arc<SwitchState>) {
             break;
         }
         let mut frame = vec![0u8; frame_len];
-        if reader.read_exact(&mut frame).await.is_err() {
+        let read_body_res = tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            r = reader.read_exact(&mut frame) => r,
+        };
+        if read_body_res.is_err() {
             break;
         }
         state.forward_frame(port_id, frame).await;

@@ -603,6 +603,12 @@ export class RfbClient {
             this.reader.restore(mark);
             break;
           }
+          if (reasonLen > 65536) {
+            this.lastError = `RFB security error reason (${reasonLen} bytes) exceeds 64 KiB safety limit.`;
+            this.setState("error");
+            this.disconnect();
+            return;
+          }
           const reasonBytes = this.reader.readBytes(reasonLen);
           if (!reasonBytes) {
             this.reader.restore(mark);
@@ -1249,7 +1255,7 @@ export class RfbClient {
     if (this.callbacks.onCursorChange) {
       if (rect.w === 0 || rect.h === 0) {
         this.callbacks.onCursorChange("none");
-      } else if (rect.w <= 64 && rect.h <= 64) {
+      } else if (rect.w <= 128 && rect.h <= 128) {
         try {
           if (!this.cursorCanvas) {
             this.cursorCanvas = document.createElement("canvas");
@@ -1282,6 +1288,8 @@ export class RfbClient {
         } catch {
           this.callbacks.onCursorChange("default");
         }
+      } else {
+        this.callbacks.onCursorChange("default");
       }
     }
 
@@ -1343,11 +1351,13 @@ export class RfbClient {
     this.sendBytes(msg);
   }
 
-  /** Sends host clipboard text to guest (bridged into guest via QEMU qemu-vdagent). */
+  /** Sends host clipboard text to guest (bridged into guest via QEMU qemu-vdagent, capped at 2 MiB). */
   sendClipboard(text: string): void {
     if (this.phase !== "normal") return;
-    const bytes = new Uint8Array(text.length);
-    for (let i = 0; i < text.length; i++) {
+    const MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024;
+    const len = Math.min(text.length, MAX_CLIPBOARD_BYTES);
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
       bytes[i] = text.charCodeAt(i) & 0xff;
     }
     const msg = new Uint8Array(8 + bytes.length);

@@ -50,9 +50,14 @@ pub fn build_qemu_nic_args(
                         fwd.host_port,
                         fwd.guest_port,
                     )?;
+                    let host_addr = if fwd.host_ip.is_ipv6() {
+                        format!("[{}]", fwd.host_ip)
+                    } else {
+                        fwd.host_ip.to_string()
+                    };
                     netdev.push_str(&format!(
                         ",hostfwd={}:{}:{}-:{}",
-                        fwd.protocol, fwd.host_ip, fwd.host_port, fwd.guest_port
+                        fwd.protocol, host_addr, fwd.host_port, fwd.guest_port
                     ));
                 }
                 args.push("-netdev".into());

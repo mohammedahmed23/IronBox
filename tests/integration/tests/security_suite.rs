@@ -26,11 +26,14 @@ use vm_network::{
     SharedFolderServerManager,
 };
 use vm_security::{
-    escape_qemu_opt_value, validate_iso_path, validate_mac_address, validate_path_within_root,
+    escape_qemu_opt_value, validate_host_transfer_file, validate_iso_path, validate_mac_address,
+    validate_managed_storage_dir, validate_named_executable_path, validate_path_within_root,
     validate_port_forward, validate_safe_identifier, validate_shared_folder_path,
     validate_usb_hex_id, AuditEventType, AuditLogger, AuditOutcome, SafeCommandSpec, SecretString,
 };
-use vm_storage::{delete_vm_directory_safely, inspect_ova_or_ovf, parse_vbox_file};
+use vm_storage::{
+    delete_vm_directory_safely, import_disk_to_qcow2, inspect_ova_or_ovf, parse_vbox_file,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Path Jail, NTFS ADS, Reserved Device Names & Sensitive Host Directories
@@ -1055,9 +1058,13 @@ fn sec_tauri_csp_and_capabilities_hardening_check() {
 
     assert!(csp.contains("default-src 'self'"));
     assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("base-uri 'none'"));
+    assert!(csp.contains("form-action 'none'"));
     assert!(!csp.contains("unsafe-eval"));
     assert!(!csp.contains("https://*"));
     assert!(!csp.contains("http://*"));
+    assert!(!csp.contains("http://127.0.0.1:*"));
     assert!(csp.contains("ws://127.0.0.1:*"));
 
     let caps_path = repo_root.join("apps/desktop/src-tauri/capabilities/default.json");
@@ -1217,4 +1224,468 @@ async fn sec_live_whpx_vm_exposes_zero_non_loopback_ports_and_no_cli_secrets() {
 
     runtime.force_stop(&vm.id).await.unwrap();
     switches.shutdown_switch("net-cyber-lab").await;
+}
+
+// ---------------------------------------------------------------------------
+// 12. Round 3 Hardening Verification Suite:
+//     - Untrusted backing-file & text-descriptor VMDK import blocking (C1)
+//     - Preferences binary allowlist & storage-dir / file-transfer jail (C2, H8)
+//     - UNC paths & trailing-space reserved-name bypass blocking (H2)
+//     - WS Display Proxy CSWSH Origin/Host/path/duplicate-token blocking
+//     - WebDAV chunked streaming, TE+CL smuggling, pre-body validation & double-slash (H4, H5, L2)
+//     - Per-port switch MAC quota isolation & DHCP anti-spoof/pending offers (H3, M8)
+//     - OVF UEFI false-positive & PAX header-count cap (M6)
+//     - SPICE authenticated ticketing & IPv6 hostfwd bracketing (M10)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sec_round3_untrusted_disk_imports_block_backing_files_and_vmdk_descriptors() {
+    let prefs = vm_core::AppPreferences::default();
+    let diag = qemu_backend::collect_host_diagnostics(&prefs);
+    let Some(qemu_img) = diag.qemu.qemu_img else {
+        return;
+    };
+
+    let dir = tempdir().unwrap();
+    let host_secret = dir.path().join("host-secret.txt");
+    std::fs::write(&host_secret, b"TOP_SECRET_HOST_CREDENTIALS").unwrap();
+
+    // 1. Crafted VMDK text descriptor pointing to host_secret -> MUST be rejected!
+    let evil_vmdk = dir.path().join("evil-descriptor.vmdk");
+    std::fs::write(
+        &evil_vmdk,
+        format!(
+            "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType=\"monolithicFlat\"\nRW 1 FLAT \"{}\" 0\n",
+            host_secret.display()
+        ),
+    )
+    .unwrap();
+    let storage_root = dir.path().join("managed");
+    std::fs::create_dir_all(&storage_root).unwrap();
+    let dst1 = storage_root.join("vm1").join("system.qcow2");
+    let vmdk_err = import_disk_to_qcow2(&qemu_img, &storage_root, &evil_vmdk, &dst1)
+        .await
+        .unwrap_err();
+    assert!(
+        vmdk_err.to_string().contains("KDMV")
+            || vmdk_err.to_string().contains("descriptor")
+            || vmdk_err.to_string().contains("extent")
+            || vmdk_err.to_string().contains("backing"),
+        "Expected VMDK descriptor security rejection, got: {vmdk_err}"
+    );
+    assert!(!dst1.exists());
+
+    // 2. Crafted QCOW2 with backing_file pointing to host_secret -> MUST be rejected!
+    let evil_qcow2 = dir.path().join("backed-attack.qcow2");
+    let status = std::process::Command::new(&qemu_img)
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "raw",
+            "-b",
+            &host_secret.to_string_lossy(),
+            &evil_qcow2.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let dst2 = storage_root.join("vm2").join("system.qcow2");
+    let backing_err = import_disk_to_qcow2(&qemu_img, &storage_root, &evil_qcow2, &dst2)
+        .await
+        .unwrap_err();
+    assert!(
+        backing_err.to_string().contains("backing-file"),
+        "Expected backing-file security rejection, got: {backing_err}"
+    );
+    assert!(!dst2.exists());
+}
+
+#[test]
+fn sec_round3_path_hygiene_preferences_binary_allowlist_and_vbox_unc_guard() {
+    let dir = tempdir().unwrap();
+
+    // UNC network paths, device namespaces, and trailing-space reserved names blocked
+    for bad in [
+        r"\\attacker.invalid\share\disk.vdi",
+        r"\\.\PhysicalDrive0",
+        r"//attacker.invalid/share/disk.vdi",
+        "CON .qcow2",
+        "NUL   ",
+        "AUX. .img",
+    ] {
+        assert!(
+            validate_path_within_root(dir.path(), Path::new(bad)).is_err(),
+            "Expected path hygiene to reject '{bad}'"
+        );
+    }
+
+    // Named executable allowlist rejects arbitrary executables (e.g., calc.exe / evil.exe)
+    let evil_bin = dir.path().join("evil.exe");
+    std::fs::write(&evil_bin, b"MZ").unwrap();
+    assert!(validate_named_executable_path(
+        &evil_bin,
+        &["qemu-system-x86_64.exe", "qemu-system-x86_64"]
+    )
+    .is_err());
+
+    let ok_bin = dir.path().join("qemu-system-x86_64.exe");
+    std::fs::write(&ok_bin, b"MZ").unwrap();
+    assert!(validate_named_executable_path(
+        &ok_bin,
+        &["qemu-system-x86_64.exe", "qemu-system-x86_64"]
+    )
+    .is_ok());
+
+    // Managed storage dir blocks system roots & OS dirs, allows dedicated user subdir
+    let custom_vms = dir.path().join("my-vms");
+    assert!(validate_managed_storage_dir(&custom_vms).is_ok());
+    #[cfg(windows)]
+    {
+        assert!(validate_managed_storage_dir(Path::new(r"C:\")).is_err());
+        assert!(validate_managed_storage_dir(Path::new(r"C:\Windows")).is_err());
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            assert!(validate_managed_storage_dir(Path::new(&profile)).is_err());
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            assert!(validate_managed_storage_dir(&Path::new(&local).join("IronBox")).is_err());
+            assert!(
+                validate_managed_storage_dir(&Path::new(&local).join("IronBox").join("vms"))
+                    .is_ok()
+            );
+        }
+    }
+
+    // Host transfer file validator blocks UNC & sensitive system files, allows normal file
+    let normal_file = dir.path().join("notes.txt");
+    std::fs::write(&normal_file, b"hello").unwrap();
+    assert!(validate_host_transfer_file(&normal_file).is_ok());
+    assert!(validate_host_transfer_file(Path::new(r"\\attacker\share\file.txt")).is_err());
+    #[cfg(windows)]
+    {
+        let win_ini = Path::new(r"C:\Windows\win.ini");
+        if win_ini.is_file() {
+            assert!(validate_host_transfer_file(win_ini).is_err());
+        }
+    }
+
+    // .vbox XML referencing UNC or absolute path NEVER populates primary_disk_path
+    let unc_vbox = dir.path().join("unc.vbox");
+    std::fs::write(
+        &unc_vbox,
+        r#"<VirtualBox><Machine name="SMBLeak" OSType="Ubuntu_64">
+        <MediaRegistry><HardDisks>
+          <HardDisk uuid="{1}" location="\\attacker.invalid\share\leak.vdi" format="VDI"/>
+        </HardDisks></MediaRegistry>
+        <Hardware><Memory RAMSize="2048"/><CPU count="2"/></Hardware>
+        </Machine></VirtualBox>"#,
+    )
+    .unwrap();
+    let parsed = parse_vbox_file(&unc_vbox).unwrap();
+    assert!(
+        parsed.primary_disk_path.is_none(),
+        "UNC HardDisk location in .vbox must NEVER be resolved or returned"
+    );
+    assert!(parsed
+        .warnings
+        .iter()
+        .any(|w| w.contains("Ignored external or absolute HardDisk path")));
+}
+
+#[tokio::test]
+async fn sec_round3_ws_proxy_blocks_cswsh_origin_bad_host_wrong_path_and_dup_tokens() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mock_vnc = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let vnc_port = mock_vnc.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = mock_vnc.accept().await {
+            let _ = s.write_all(b"RFB 003.008\n").await;
+        }
+    });
+
+    let mgr = DisplayProxyManager::new();
+    let ticket = mgr
+        .start_proxy("vm-cswsh", vnc_port, SecretString::new("pw123456"))
+        .await
+        .unwrap();
+    let token = ticket.ws_url.split("token=").nth(1).unwrap().to_string();
+
+    // 1. Cross-origin webpage attempting CSWSH even WITH valid token -> rejected
+    let mut evil_origin_req = ticket.ws_url.as_str().into_client_request().unwrap();
+    evil_origin_req
+        .headers_mut()
+        .insert("Origin", "https://evil.attacker.com".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(evil_origin_req)
+        .await
+        .is_err());
+
+    // 2. Wrong path `/other` -> rejected
+    let bad_path = format!("ws://127.0.0.1:{}/other?token={token}", ticket.proxy_port);
+    assert!(tokio_tungstenite::connect_async(&bad_path).await.is_err());
+
+    // 3. Duplicate token param smuggling -> rejected
+    let dup_tok = format!(
+        "ws://127.0.0.1:{}/rfb?token={token}&token={token}",
+        ticket.proxy_port
+    );
+    assert!(tokio_tungstenite::connect_async(&dup_tok).await.is_err());
+
+    // 4. Legitimate Tauri WebView origin + valid token -> allowed
+    let mut ok_req = ticket.ws_url.as_str().into_client_request().unwrap();
+    ok_req
+        .headers_mut()
+        .insert("Origin", "http://tauri.localhost".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(ok_req).await.is_ok());
+
+    mgr.stop_all().await;
+}
+
+#[tokio::test]
+async fn sec_round3_webdav_chunked_streaming_te_cl_smuggling_and_double_slash() {
+    let dir = tempdir().unwrap();
+    let rw_dir = dir.path().join("rw");
+    let ro_dir = dir.path().join("ro");
+    std::fs::create_dir_all(&rw_dir).unwrap();
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::write(ro_dir.join("note.txt"), b"ok-ro").unwrap();
+
+    let mgr = SharedFolderServerManager::new();
+    let ticket = mgr
+        .start_for_vm(
+            "vm-r3-dav",
+            vec![
+                SharedFolderConfig {
+                    id: "rw".into(),
+                    name: "rw".into(),
+                    host_path: rw_dir.clone(),
+                    read_only: false,
+                    auto_mount: true,
+                },
+                SharedFolderConfig {
+                    id: "ro".into(),
+                    name: "ro".into(),
+                    host_path: ro_dir.clone(),
+                    read_only: true,
+                    auto_mount: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let port = ticket.port;
+    let host = format!("Host: 127.0.0.1:{port}");
+    let auth = basic_auth(&ticket.username, &ticket.password);
+
+    // 1. Transfer-Encoding + Content-Length smuggling -> 400 Bad Request
+    let smuggle = raw_http(
+        port,
+        format!(
+            "PUT /rw/smuggle.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(smuggle.starts_with("HTTP/1.1 400"));
+    assert!(!rw_dir.join("smuggle.txt").exists());
+
+    // 2. Unknown Transfer-Encoding -> 501 Not Implemented
+    let bad_te = raw_http(
+        port,
+        format!("PUT /rw/gzip.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nTransfer-Encoding: gzip\r\n\r\n")
+            .as_bytes(),
+    )
+    .await;
+    assert!(bad_te.starts_with("HTTP/1.1 501"));
+
+    // 3. Valid Transfer-Encoding: chunked PUT streams full file atomically (never 0-byte truncation!)
+    let chunked_put = raw_http(
+        port,
+        format!(
+            "PUT /rw/chunked.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        chunked_put.starts_with("HTTP/1.1 201"),
+        "Expected 201 for valid chunked PUT, got '{chunked_put}'"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rw_dir.join("chunked.txt")).unwrap(),
+        "hello world"
+    );
+
+    // 4. Non-zero Content-Length on GET rejected immediately with 400 (no RAM DoS!)
+    let get_with_body = raw_http(
+        port,
+        format!(
+            "GET /ro/note.txt HTTP/1.1\r\n{host}\r\n{auth}\r\nContent-Length: 100000000\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(get_with_body.starts_with("HTTP/1.1 400"));
+
+    // 5. Double-slash path `/rw//chunked.txt` resolves cleanly inside share jail
+    let double_slash = raw_http(
+        port,
+        format!("GET /rw//chunked.txt HTTP/1.1\r\n{host}\r\n{auth}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert!(double_slash.starts_with("HTTP/1.1 200"));
+    assert!(double_slash.ends_with("hello world"));
+
+    mgr.stop_all().await;
+}
+
+#[tokio::test]
+async fn sec_round3_switch_per_port_mac_quota_dhcp_antispoof_ovf_and_spice_hardening() {
+    // 1. Switch per-port MAC flood cannot evict another port's learned MAC
+    let mgr = IsolatedSwitchManager::new();
+    let port = mgr
+        .ensure_switch_configured("r3-iso", "10.88.0.0/24", true)
+        .await
+        .unwrap();
+    let mut victim = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut attacker = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let victim_mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+    let mut vframe = vec![0u8; 60];
+    vframe[0..6].copy_from_slice(&[0xff; 6]);
+    vframe[6..12].copy_from_slice(&victim_mac);
+    vframe[12..14].copy_from_slice(&[0x08, 0x00]);
+    victim
+        .write_all(&(vframe.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    victim.write_all(&vframe).await.unwrap();
+
+    // Attacker floods 200 unique MACs -> capped at 64 for attacker port, victim MAC preserved!
+    let mut aframe = vec![0u8; 60];
+    aframe[0..6].copy_from_slice(&[0xff; 6]);
+    aframe[12..14].copy_from_slice(&[0x08, 0x00]);
+    for i in 0u16..200 {
+        aframe[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, (i >> 8) as u8, (i & 0xff) as u8]);
+        attacker
+            .write_all(&(aframe.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        attacker.write_all(&aframe).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let metrics = mgr.metrics_all().await;
+    let sw = metrics.iter().find(|m| m.network_id == "r3-iso").unwrap();
+    assert!(
+        sw.learned_macs <= 65,
+        "Per-port MAC quota should cap attacker to 64 (+1 victim), got {}",
+        sw.learned_macs
+    );
+    mgr.shutdown_all().await;
+
+    // 2. DHCP rejects spoofed chaddr != eth_src and does not commit lease on bare DHCPDISCOVER
+    let mut dhcp = EmbeddedLabDhcpServer::from_cidr("10.88.0.0/24");
+    let build_dhcp = |eth_src: [u8; 6], chaddr: [u8; 6], msg_type: u8| -> Vec<u8> {
+        let mut bootp = vec![0u8; 240];
+        bootp[0] = 1;
+        bootp[1] = 1;
+        bootp[2] = 6;
+        bootp[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        bootp[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        bootp[28..34].copy_from_slice(&chaddr);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp.extend_from_slice(&[53, 1, msg_type, 255]);
+        let udp_len = (8 + bootp.len()) as u16;
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&68u16.to_be_bytes());
+        udp.extend_from_slice(&67u16.to_be_bytes());
+        udp.extend_from_slice(&udp_len.to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(&bootp);
+        let ip_len = (20 + udp.len()) as u16;
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xff; 6]);
+        frame.extend_from_slice(&eth_src);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        frame.extend_from_slice(&ip);
+        frame.extend_from_slice(&udp);
+        frame
+    };
+    let legit_mac = [0x52, 0x54, 0x00, 0x01, 0x02, 0x03];
+    let rogue_mac = [0x52, 0x54, 0x00, 0xde, 0xad, 0x01];
+
+    // Spoofed DISCOVER rejected
+    assert!(dhcp
+        .handle_ethernet_frame(&build_dhcp(rogue_mac, legit_mac, 1))
+        .is_none());
+    // Legit DISCOVER produces OFFER without committing confirmed lease yet
+    assert!(dhcp
+        .handle_ethernet_frame(&build_dhcp(legit_mac, legit_mac, 1))
+        .is_some());
+    assert!(dhcp.active_leases().is_empty());
+    // Legit REQUEST commits lease
+    assert!(dhcp
+        .handle_ethernet_frame(&build_dhcp(legit_mac, legit_mac, 3))
+        .is_some());
+    assert_eq!(dhcp.active_leases().len(), 1);
+    // Forged RELEASE from rogue MAC cannot evict legit VM's lease
+    assert!(dhcp
+        .handle_ethernet_frame(&build_dhcp(rogue_mac, legit_mac, 7))
+        .is_none());
+    assert_eq!(dhcp.active_leases().len(), 1);
+
+    // 3. OVF containing word "definition"/"specification" stays Legacy BIOS (no false-positive UEFI)
+    let dir = tempdir().unwrap();
+    let bios_ovf = dir.path().join("bios-appliance.ovf");
+    std::fs::write(
+        &bios_ovf,
+        r#"<Envelope><References><File ovf:href="disk.vmdk"/></References><VirtualSystem><Info>OVF specification definition</Info><Name>BiosBox</Name></VirtualSystem></Envelope>"#,
+    )
+    .unwrap();
+    let ovf_spec = inspect_ova_or_ovf(&bios_ovf).unwrap();
+    assert_eq!(ovf_spec.firmware, FirmwareMode::Bios);
+
+    // 4. External SPICE must NEVER emit `disable-ticketing=on`
+    let spice_cfg = vm_core::DisplayConfig {
+        transport: vm_core::DisplayTransportMode::ExternalSpice,
+        ..vm_core::DisplayConfig::default()
+    };
+    let spice_args =
+        vm_display::build_qemu_display_args(&spice_cfg, true, None, Some(5931), true, false, false)
+            .unwrap();
+    assert!(spice_args.iter().any(|a| a == "addr=127.0.0.1,port=5931"));
+    assert!(!spice_args.iter().any(|a| a.contains("disable-ticketing")));
+
+    // 5. IPv6 loopback port forward brackets `[::1]` cleanly for QEMU
+    let ipv6_nic = vec![vm_core::NetworkAdapterConfig {
+        id: "nic0".into(),
+        name: "NAT6".into(),
+        mode: NetworkMode::Nat,
+        network_id: Some("net-default-nat".into()),
+        nic_model: vm_core::NicModel::VirtioNet,
+        mac_address: "52:54:00:12:34:56".into(),
+        link_up: true,
+        bridge_interface: None,
+        port_forwards: vec![PortForwardRule {
+            id: "pf6".into(),
+            label: "SSH6".into(),
+            protocol: "tcp".into(),
+            host_ip: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            host_port: 2222,
+            guest_port: 22,
+        }],
+    }];
+    let nic_args = build_qemu_nic_args(&ipv6_nic, &ResolvedNicEndpoints::default()).unwrap();
+    assert!(nic_args
+        .iter()
+        .any(|a| a.contains("hostfwd=tcp:[::1]:2222-:22")));
 }

@@ -299,7 +299,7 @@ export function SnapshotsPage({
                         </button>
                         <button
                           className="btn btn-sm btn-danger"
-                          disabled={busy}
+                          disabled={busy || (isRunning && !caps?.live_snapshots_supported)}
                           onClick={() => handleDelete(s.name)}
                         >
                           <Trash2 size={13} />
@@ -350,7 +350,7 @@ export function SnapshotsPage({
                           </button>
                           <button
                             className="btn btn-sm btn-danger"
-                            disabled={busy}
+                            disabled={busy || (isRunning && !caps?.live_snapshots_supported)}
                             onClick={() => handleDelete(s.name)}
                           >
                             <Trash2 size={13} />

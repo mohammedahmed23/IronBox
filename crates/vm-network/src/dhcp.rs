@@ -11,6 +11,8 @@ const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
 const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 const LEASE_DURATION_SECS: u32 = 3600;
+const OFFER_TTL_SECS: i64 = 30;
+const MAX_PENDING_OFFERS: usize = 64;
 
 /// Locally administered virtual MAC owned by IronBox's embedded isolated-lab DHCP/ARP responder.
 pub const VIRTUAL_DHCP_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xae, 0x61, 0x5d];
@@ -42,6 +44,7 @@ pub struct EmbeddedLabDhcpServer {
     pool_end: u32,
     next_offset: u32,
     leases: HashMap<[u8; 6], LeaseEntry>,
+    pending_offers: HashMap<[u8; 6], LeaseEntry>,
 }
 
 impl EmbeddedLabDhcpServer {
@@ -73,6 +76,7 @@ impl EmbeddedLabDhcpServer {
             pool_end,
             next_offset: 0,
             leases: HashMap::new(),
+            pending_offers: HashMap::new(),
         }
     }
 
@@ -190,6 +194,17 @@ impl EmbeddedLabDhcpServer {
         let mut client_mac = [0u8; 6];
         client_mac.copy_from_slice(&bootp[28..34]);
 
+        // Reject invalid broadcast/multicast/zero client MACs and require L2 Ethernet source MAC
+        // to match BOOTP chaddr on direct (non-relayed) frames to block spoofed lease exhaustion
+        // and forged DHCPRELEASE attacks.
+        if (client_mac[0] & 0x01) != 0 || client_mac == [0u8; 6] {
+            return None;
+        }
+        let giaddr = &bootp[24..28];
+        if giaddr == [0u8; 4] && &frame[6..12] != client_mac.as_slice() {
+            return None;
+        }
+
         // Parse DHCP options safely
         let mut msg_type: Option<u8> = None;
         let mut hostname: Option<String> = None;
@@ -233,25 +248,90 @@ impl EmbeddedLabDhcpServer {
 
         match msg_type? {
             1 => {
-                // DHCPDISCOVER -> DHCPOFFER (2)
-                let offered_ip = self.allocate_ip(client_mac, hostname)?;
+                // DHCPDISCOVER -> short-lived DHCPOFFER (2) without committing a 1-hour lease
+                let offered_ip = self.offer_ip(client_mac, hostname)?;
                 Some(self.build_dhcp_reply_frame(xid, flags, client_mac, offered_ip, 2))
             }
             3 => {
-                // DHCPREQUEST -> DHCPACK (5)
-                let assigned_ip = self.allocate_ip(client_mac, hostname)?;
+                // DHCPREQUEST -> commit confirmed lease & send DHCPACK (5)
+                let assigned_ip = self.commit_lease(client_mac, hostname)?;
                 Some(self.build_dhcp_reply_frame(xid, flags, client_mac, assigned_ip, 5))
             }
             7 => {
-                // DHCPRELEASE
+                // DHCPRELEASE (Ethernet source MAC verified above)
                 self.leases.remove(&client_mac);
+                self.pending_offers.remove(&client_mac);
                 None
             }
             _ => None,
         }
     }
 
-    fn allocate_ip(&mut self, mac: [u8; 6], hostname: Option<String>) -> Option<Ipv4Addr> {
+    fn find_free_ip(&mut self, now: DateTime<Utc>) -> Option<Ipv4Addr> {
+        self.leases.retain(|_, e| e.expires_at > now);
+        self.pending_offers.retain(|_, e| e.expires_at > now);
+
+        let pool_size = self
+            .pool_end
+            .saturating_sub(self.pool_start)
+            .saturating_add(1);
+        for step in 0..pool_size {
+            let offset = (self.next_offset + step) % pool_size;
+            let candidate = Ipv4Addr::from(self.pool_start + offset);
+            let in_use = self.leases.values().any(|e| e.ip == candidate)
+                || self.pending_offers.values().any(|e| e.ip == candidate);
+            if !in_use {
+                self.next_offset = (offset + 1) % pool_size;
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn offer_ip(&mut self, mac: [u8; 6], hostname: Option<String>) -> Option<Ipv4Addr> {
+        let now = Utc::now();
+        if let Some(existing) = self.leases.get(&mac) {
+            if existing.expires_at > now {
+                return Some(existing.ip);
+            }
+        }
+        if let Some(pending) = self.pending_offers.get_mut(&mac) {
+            if pending.expires_at > now {
+                if hostname.is_some() {
+                    pending.hostname = hostname;
+                }
+                pending.expires_at = now + Duration::seconds(OFFER_TTL_SECS);
+                return Some(pending.ip);
+            }
+        }
+
+        self.pending_offers.retain(|_, e| e.expires_at > now);
+        if self.pending_offers.len() >= MAX_PENDING_OFFERS {
+            // Evict the oldest pending offer to prevent DISCOVER table exhaustion
+            if let Some(oldest_mac) = self
+                .pending_offers
+                .iter()
+                .min_by_key(|(_, e)| e.leased_at)
+                .map(|(k, _)| *k)
+            {
+                self.pending_offers.remove(&oldest_mac);
+            }
+        }
+
+        let candidate = self.find_free_ip(now)?;
+        self.pending_offers.insert(
+            mac,
+            LeaseEntry {
+                ip: candidate,
+                hostname,
+                leased_at: now,
+                expires_at: now + Duration::seconds(OFFER_TTL_SECS),
+            },
+        );
+        Some(candidate)
+    }
+
+    fn commit_lease(&mut self, mac: [u8; 6], hostname: Option<String>) -> Option<Ipv4Addr> {
         let now = Utc::now();
         let expires = now + Duration::seconds(i64::from(LEASE_DURATION_SECS));
 
@@ -264,32 +344,33 @@ impl EmbeddedLabDhcpServer {
             return Some(entry.ip);
         }
 
-        // Evict expired leases before scanning pool
-        self.leases.retain(|_, e| e.expires_at > now);
-
-        let pool_size = self
-            .pool_end
-            .saturating_sub(self.pool_start)
-            .saturating_add(1);
-        for step in 0..pool_size {
-            let offset = (self.next_offset + step) % pool_size;
-            let candidate = Ipv4Addr::from(self.pool_start + offset);
-            let in_use = self.leases.values().any(|e| e.ip == candidate);
-            if !in_use {
-                self.next_offset = (offset + 1) % pool_size;
+        if let Some(pending) = self.pending_offers.remove(&mac) {
+            if pending.expires_at > now && !self.leases.values().any(|e| e.ip == pending.ip) {
+                let ip = pending.ip;
                 self.leases.insert(
                     mac,
                     LeaseEntry {
-                        ip: candidate,
-                        hostname,
+                        ip,
+                        hostname: hostname.or(pending.hostname),
                         leased_at: now,
                         expires_at: expires,
                     },
                 );
-                return Some(candidate);
+                return Some(ip);
             }
         }
-        None
+
+        let candidate = self.find_free_ip(now)?;
+        self.leases.insert(
+            mac,
+            LeaseEntry {
+                ip: candidate,
+                hostname,
+                leased_at: now,
+                expires_at: expires,
+            },
+        );
+        Some(candidate)
     }
 
     fn build_dhcp_reply_frame(

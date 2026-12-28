@@ -202,9 +202,127 @@ pub async fn inspect_external_disk(
     parse_qemu_img_info_json(&canonical, &stdout)
 }
 
+const MAX_IMPORT_VIRTUAL_BYTES: u64 = 16_384 * 1024 * 1024 * 1024; // 16 TiB
+const ALLOWED_IMPORT_FORMATS: &[&str] = &["raw", "qcow2", "vdi", "vmdk", "vpc", "vhdx"];
+
+fn normalize_cmp_path(p: &Path) -> String {
+    let raw = p
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+/// Inspects an untrusted external disk image via `qemu-img info --output=json` and rejects
+/// arbitrary-host-file-read vectors (backing files, QCOW2 external `data-file`, VMDK text
+/// descriptors / external extents, unrecognized formats, and multi-TiB decompression bombs).
+/// Returns the verified format name to pin with `-f` during `qemu-img convert`.
+async fn verify_safe_import_image(
+    qemu_img: &Path,
+    canonical_src: &Path,
+) -> Result<String, StorageError> {
+    let args = vec![
+        "info".to_string(),
+        "--output=json".to_string(),
+        canonical_src.to_string_lossy().into_owned(),
+    ];
+    let stdout = run_qemu_img(qemu_img, &args).await?;
+    let val: serde_json::Value =
+        serde_json::from_str(&stdout).map_err(|e| StorageError::ParseError(e.to_string()))?;
+
+    let format = val
+        .get("format")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| StorageError::ParseError("qemu-img info missing 'format' field".into()))?
+        .to_ascii_lowercase();
+
+    if !ALLOWED_IMPORT_FORMATS.contains(&format.as_str()) {
+        return Err(StorageError::ConstraintViolation(format!(
+            "Unsupported or unsafe external disk format '{format}'."
+        )));
+    }
+
+    if val
+        .get("backing-filename")
+        .and_then(|v| v.as_str())
+        .is_some()
+        || val
+            .get("full-backing-filename")
+            .and_then(|v| v.as_str())
+            .is_some()
+    {
+        return Err(StorageError::ConstraintViolation(
+            "Refusing to import external disk with a backing-file reference (security restriction against arbitrary host file disclosure). Flatten or merge snapshots in the source hypervisor first."
+                .into(),
+        ));
+    }
+
+    // Reject QCOW2 v3 external `data-file` references (arbitrary host file read vector)
+    if let Some(data_obj) = val.pointer("/format-specific/data") {
+        if data_obj.get("data-file").and_then(|v| v.as_str()).is_some() {
+            return Err(StorageError::ConstraintViolation(
+                "Refusing to import QCOW2 image with an external data-file reference.".into(),
+            ));
+        }
+    }
+
+    // Reject VMDK text descriptors (`# Disk DescriptorFile`) and multi-extent VMDKs that could
+    // point to arbitrary host files or remote UNC paths.
+    if format == "vmdk" {
+        use std::io::Read;
+        let mut f = std::fs::File::open(canonical_src)?;
+        let mut magic = [0u8; 4];
+        let n = f.read(&mut magic)?;
+        if n < 4 || &magic != b"KDMV" {
+            return Err(StorageError::ConstraintViolation(
+                "Refusing to import text-descriptor or non-monolithic VMDK (only single-file binary KDMV/streamOptimized VMDK images are allowed)."
+                    .into(),
+            ));
+        }
+        if let Some(extents) = val
+            .pointer("/format-specific/data/extents")
+            .and_then(|v| v.as_array())
+        {
+            if extents.len() > 1 {
+                return Err(StorageError::ConstraintViolation(
+                    "Refusing to import multi-extent VMDK image.".into(),
+                ));
+            }
+            let expected_norm = normalize_cmp_path(canonical_src);
+            for ext in extents {
+                if let Some(fname) = ext.get("filename").and_then(|v| v.as_str()) {
+                    let ext_norm = normalize_cmp_path(Path::new(fname));
+                    if ext_norm != expected_norm {
+                        return Err(StorageError::ConstraintViolation(
+                            "Refusing to import VMDK referencing an external extent file.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let virtual_size = val
+        .get("virtual-size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if virtual_size == 0 || virtual_size > MAX_IMPORT_VIRTUAL_BYTES {
+        return Err(StorageError::ConstraintViolation(format!(
+            "External disk virtual size ({virtual_size} bytes) is out of safe bounds (1 B ..= 16 TiB)."
+        )));
+    }
+
+    Ok(format)
+}
+
 /// Safely converts an external virtual disk (e.g., VirtualBox `.vdi`, VMware `.vmdk`, Hyper-V `.vhdx`)
 /// into a brand-new standalone QCOW2 v3 image inside `storage_root`.
-/// The original source file is opened read-only by `qemu-img convert` and is never modified.
+/// The original source file is validated against external file references, pinned with `-f`,
+/// opened read-only by `qemu-img convert`, and never modified.
 pub async fn import_disk_to_qcow2(
     qemu_img: &Path,
     storage_root: &Path,
@@ -212,6 +330,8 @@ pub async fn import_disk_to_qcow2(
     dest_qcow2_path: &Path,
 ) -> Result<DiskInfo, StorageError> {
     let canonical_src = validate_import_disk_path(source_disk_path)?;
+    let verified_format = verify_safe_import_image(qemu_img, &canonical_src).await?;
+
     std::fs::create_dir_all(storage_root)?;
     let canonical_dst = validate_path_within_root(storage_root, dest_qcow2_path)?;
     if canonical_dst.exists() {
@@ -226,6 +346,8 @@ pub async fn import_disk_to_qcow2(
 
     let args = vec![
         "convert".to_string(),
+        "-f".to_string(),
+        verified_format,
         "-O".to_string(),
         "qcow2".to_string(),
         "-o".to_string(),
@@ -252,6 +374,16 @@ pub async fn create_linked_clone_disk(
             canonical_backing.display()
         )));
     }
+    let backing_info = inspect_disk(qemu_img, storage_root, &canonical_backing).await?;
+    let backing_fmt = match backing_info.format.to_ascii_lowercase().as_str() {
+        "qcow2" => "qcow2",
+        "raw" => "raw",
+        other => {
+            return Err(StorageError::ConstraintViolation(format!(
+                "Linked clones only support QCOW2 or RAW backing disks (found '{other}')."
+            )));
+        }
+    };
     let canonical_dst = validate_path_within_root(storage_root, dest_qcow2_path)?;
     if canonical_dst.exists() {
         return Err(StorageError::ConstraintViolation(format!(
@@ -268,7 +400,7 @@ pub async fn create_linked_clone_disk(
         "-f".to_string(),
         "qcow2".to_string(),
         "-F".to_string(),
-        "qcow2".to_string(),
+        backing_fmt.to_string(),
         "-b".to_string(),
         canonical_backing.to_string_lossy().into_owned(),
         "-o".to_string(),
@@ -385,24 +517,40 @@ pub async fn resize_qcow2_disk(
 }
 
 /// Runs `qemu-img check --output=json` to detect QCOW2 corruptions or refcount leaks.
+/// Per QEMU documentation, `qemu-img check` exits with status `0` (clean), `2` (corruptions
+/// detected), or `3` (cluster leaks detected) while emitting structured JSON to stdout.
 pub async fn check_disk(
     qemu_img: &Path,
     storage_root: &Path,
     disk_path: &Path,
 ) -> Result<DiskCheckResult, StorageError> {
     let canonical = validate_path_within_root(storage_root, disk_path)?;
-    let args = vec![
-        "check".to_string(),
-        "--output=json".to_string(),
-        canonical.to_string_lossy().into_owned(),
-    ];
-    let stdout = run_qemu_img(qemu_img, &args).await?;
+    let validated_bin = validate_executable_path(qemu_img)?;
+    let mut cmd = Command::new(&validated_bin);
+    cmd.args(["check", "--output=json", &canonical.to_string_lossy()])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().await?;
+    let code = output.status.code().unwrap_or(-1);
+    if !matches!(code, 0 | 2 | 3) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(StorageError::QemuImgFailed {
+            command: "check".into(),
+            stderr: if stderr.is_empty() { stdout } else { stderr },
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let val: serde_json::Value =
         serde_json::from_str(&stdout).map_err(|e| StorageError::ParseError(e.to_string()))?;
     let corruptions = val.get("corruptions").and_then(|v| v.as_u64()).unwrap_or(0);
     let leaks = val.get("leaks").and_then(|v| v.as_u64()).unwrap_or(0);
     let image_end_offset = val.get("image-end-offset").and_then(|v| v.as_u64());
-    let healthy = corruptions == 0 && leaks == 0;
+    let healthy = code == 0 && corruptions == 0 && leaks == 0;
     let summary = if healthy {
         "No QCOW2 corruptions or cluster leaks detected.".into()
     } else {

@@ -1,7 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ pub struct VmLogEntry {
 
 struct RunningVm {
     vm_id: String,
+    launch_id: u64,
     child: Arc<Mutex<Child>>,
     swtpm_child: Option<Arc<Mutex<Child>>>,
     qmp: Option<Arc<QmpClient>>,
@@ -52,6 +54,7 @@ struct RunningVm {
     qmp_port: u16,
     vnc_port: Option<u16>,
     spice_port: Option<u16>,
+    spice_password: Option<SecretString>,
     ws_proxy_port: Option<u16>,
     qga_port: Option<u16>,
     serial_port: Option<u16>,
@@ -68,6 +71,8 @@ struct RunningVm {
 /// and bounded per-VM stdout/stderr diagnostic logs.
 pub struct VmRuntimeManager {
     running: Arc<Mutex<HashMap<String, RunningVm>>>,
+    starting: Arc<Mutex<HashSet<String>>>,
+    next_launch_id: AtomicU64,
     logs: Arc<Mutex<HashMap<String, VecDeque<VmLogEntry>>>>,
     serial_output: Arc<Mutex<HashMap<String, String>>>,
     sys: Arc<Mutex<System>>,
@@ -83,6 +88,8 @@ impl VmRuntimeManager {
     ) -> Self {
         Self {
             running: Arc::new(Mutex::new(HashMap::new())),
+            starting: Arc::new(Mutex::new(HashSet::new())),
+            next_launch_id: AtomicU64::new(1),
             logs: Arc::new(Mutex::new(HashMap::new())),
             serial_output: Arc::new(Mutex::new(HashMap::new())),
             sys: Arc::new(Mutex::new(System::new())),
@@ -135,31 +142,51 @@ impl VmRuntimeManager {
     }
 
     pub async fn is_running(&self, vm_id: &str) -> bool {
+        if self.starting.lock().await.contains(vm_id) {
+            return true;
+        }
         let guard = self.running.lock().await;
         guard
             .get(vm_id)
             .map(|r| {
                 matches!(
                     r.state,
-                    VmState::Starting | VmState::Running | VmState::Paused
+                    VmState::Starting | VmState::Running | VmState::Paused | VmState::Stopping
                 )
             })
             .unwrap_or(false)
     }
 
-    /// Starts a VM after running strict hardware-acceleration checks, preparing isolated L2
-    /// switches, spawning WebDAV shared folders, spawning QEMU safely without shell interpolation,
-    /// connecting QMP/QGA/serial, setting the per-session VNC password via QMP, and launching the display proxy.
+    /// Starts a VM after atomically reserving its lifecycle slot (preventing concurrent double-start
+    /// or mid-boot QCOW2 mutation), running strict hardware-acceleration checks, preparing isolated
+    /// L2 switches, spawning WebDAV shared folders, spawning QEMU safely without shell interpolation,
+    /// connecting QMP/QGA/serial, setting per-session VNC/SPICE passwords via QMP, and launching the display proxy.
     pub async fn start_vm(
         &self,
         vm: &VmConfig,
         prefs: &AppPreferences,
         networks: &[VirtualNetwork],
     ) -> Result<VmRuntimeStatus, BackendError> {
-        if self.is_running(&vm.id).await {
-            return Err(BackendError::AlreadyRunning(vm.name.clone()));
+        {
+            let mut starting = self.starting.lock().await;
+            let running = self.running.lock().await;
+            if starting.contains(&vm.id) || running.contains_key(&vm.id) {
+                return Err(BackendError::AlreadyRunning(vm.name.clone()));
+            }
+            starting.insert(vm.id.clone());
         }
 
+        let res = self.start_vm_inner(vm, prefs, networks).await;
+        self.starting.lock().await.remove(&vm.id);
+        res
+    }
+
+    async fn start_vm_inner(
+        &self,
+        vm: &VmConfig,
+        prefs: &AppPreferences,
+        networks: &[VirtualNetwork],
+    ) -> Result<VmRuntimeStatus, BackendError> {
         let diag = collect_host_diagnostics(prefs);
         let accelerator = resolve_accelerator(vm.acceleration, &diag)?;
 
@@ -297,7 +324,7 @@ impl VmRuntimeManager {
             qga_port,
             serial_port,
         };
-        let plan = build_qemu_command_with_aux(
+        let plan = match build_qemu_command_with_aux(
             vm,
             &diag.qemu,
             &prefs.vm_storage_dir,
@@ -308,7 +335,17 @@ impl VmRuntimeManager {
             &endpoints,
             swtpm_endpoint.as_ref(),
             &aux,
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.share_servers.stop_for_vm(&vm.id).await;
+                if let Some(sw) = &swtpm_child_handle {
+                    let mut s = sw.lock().await;
+                    let _ = s.kill().await;
+                }
+                return Err(e);
+            }
+        };
 
         for w in &plan.warnings {
             self.append_log(&vm.id, "system", format!("WARNING: {w}"))
@@ -338,12 +375,20 @@ impl VmRuntimeManager {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = command.spawn().map_err(|e| {
-            BackendError::Process(format!(
-                "Failed to spawn {}: {e}",
-                plan.command.program().display()
-            ))
-        })?;
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.share_servers.stop_for_vm(&vm.id).await;
+                if let Some(sw) = &swtpm_child_handle {
+                    let mut s = sw.lock().await;
+                    let _ = s.kill().await;
+                }
+                return Err(BackendError::Process(format!(
+                    "Failed to spawn {}: {e}",
+                    plan.command.program().display()
+                )));
+            }
+        };
 
         let pid = child.id();
         let job_guard = pid.and_then(|p| {
@@ -403,7 +448,13 @@ impl VmRuntimeManager {
             Ok(client) => Arc::new(client),
             Err(e) => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 self.share_servers.stop_for_vm(&vm.id).await;
+                if let Some(sw) = &swtpm_child_handle {
+                    let mut s = sw.lock().await;
+                    let _ = s.kill().await;
+                    let _ = s.wait().await;
+                }
                 let logs = self.get_logs(&vm.id).await;
                 let stderr_hint = logs
                     .iter()
@@ -421,16 +472,38 @@ impl VmRuntimeManager {
             }
         };
 
-        // Set per-session VNC password via QMP and start local authenticated WebSocket proxy
+        // Set per-session VNC or SPICE password via QMP and start local authenticated WebSocket proxy
         let mut ws_proxy_port = None;
-        if let Some(vp) = vnc_port {
-            let vnc_password = SecretString::random_vnc_password()?;
-            qmp.set_vnc_password(&vnc_password).await?;
-            let ticket = self
-                .display_proxies
-                .start_proxy(&vm.id, vp, vnc_password)
-                .await?;
-            ws_proxy_port = Some(ticket.proxy_port);
+        let mut spice_password: Option<SecretString> = None;
+        let display_init_res: Result<(), BackendError> = async {
+            if let Some(vp) = vnc_port {
+                let vnc_password = SecretString::random_vnc_password()?;
+                qmp.set_vnc_password(&vnc_password).await?;
+                let ticket = self
+                    .display_proxies
+                    .start_proxy(&vm.id, vp, vnc_password)
+                    .await?;
+                ws_proxy_port = Some(ticket.proxy_port);
+            }
+            if spice_port.is_some() {
+                let sp_pw = SecretString::random_hex(16)?;
+                qmp.set_spice_password(&sp_pw).await?;
+                spice_password = Some(sp_pw);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = display_init_res {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            self.display_proxies.stop_proxy(&vm.id).await;
+            self.share_servers.stop_for_vm(&vm.id).await;
+            if let Some(sw) = &swtpm_child_handle {
+                let mut s = sw.lock().await;
+                let _ = s.kill().await;
+                let _ = s.wait().await;
+            }
+            return Err(e);
         }
 
         // Attach background loopback serial console bridge (ttyS0) with startup retry
@@ -447,6 +520,9 @@ impl VmRuntimeManager {
             tokio::spawn(async move {
                 let mut connected = None;
                 for _ in 0..15 {
+                    if rx.is_closed() {
+                        return;
+                    }
                     match TcpStream::connect(("127.0.0.1", sp)).await {
                         Ok(s) => {
                             connected = Some(s);
@@ -490,9 +566,11 @@ impl VmRuntimeManager {
         }
 
         let started_at = Utc::now();
+        let launch_id = self.next_launch_id.fetch_add(1, Ordering::Relaxed);
         let child_arc = Arc::new(Mutex::new(child));
         let running_entry = RunningVm {
             vm_id: vm.id.clone(),
+            launch_id,
             child: Arc::clone(&child_arc),
             swtpm_child: swtpm_child_handle.clone(),
             qmp: Some(Arc::clone(&qmp)),
@@ -503,6 +581,7 @@ impl VmRuntimeManager {
             qmp_port,
             vnc_port,
             spice_port,
+            spice_password,
             ws_proxy_port,
             qga_port,
             serial_port,
@@ -521,7 +600,7 @@ impl VmRuntimeManager {
             .await
             .insert(vm.id.clone(), running_entry);
 
-        // Background exit monitor + periodic QGA guest IP/telemetry refresher
+        // Background exit monitor + periodic QGA guest IP/telemetry refresher (scoped strictly to launch_id)
         let running_map = Arc::clone(&self.running);
         let proxies = Arc::clone(&self.display_proxies);
         let shares = Arc::clone(&self.share_servers);
@@ -542,15 +621,25 @@ impl VmRuntimeManager {
                     }
                 };
                 if let Some(status) = exited {
-                    proxies.stop_proxy(&vid).await;
-                    shares.stop_for_vm(&vid).await;
                     if let Some(sw) = &swtpm_child_handle {
                         let mut s = sw.lock().await;
                         let _ = s.kill().await;
                     }
-                    let mut guard = running_map.lock().await;
-                    if let Some(r) = guard.remove(&vid) {
-                        let _ = r.vm_id;
+                    // Only clean up shared VM slots if this launch_id is still the active entry
+                    // (prevents an old exit monitor from tearing down a rapidly restarted VM!).
+                    let was_current_launch = {
+                        let mut guard = running_map.lock().await;
+                        if guard.get(&vid).map(|r| r.launch_id) == Some(launch_id) {
+                            let removed = guard.remove(&vid);
+                            let _ = removed.map(|r| r.vm_id);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if was_current_launch {
+                        proxies.stop_proxy(&vid).await;
+                        shares.stop_for_vm(&vid).await;
                     }
                     let mut lmap = logs.lock().await;
                     let q = lmap.entry(vid.clone()).or_default();
@@ -565,13 +654,24 @@ impl VmRuntimeManager {
                     break;
                 }
 
-                // Poll QEMU Guest Agent gently every ~6 seconds when running
+                // Poll QEMU Guest Agent gently every ~6 seconds only when actively Running (not Paused)
                 if tick_count % 12 == 4 {
                     if let Some(qp) = qga_port {
-                        let snap = query_guest_agent(qp).await;
-                        let mut guard = running_map.lock().await;
-                        if let Some(entry) = guard.get_mut(&vid) {
-                            entry.guest_snapshot = snap;
+                        let is_actively_running = {
+                            let guard = running_map.lock().await;
+                            guard
+                                .get(&vid)
+                                .map(|e| e.launch_id == launch_id && e.state == VmState::Running)
+                                .unwrap_or(false)
+                        };
+                        if is_actively_running {
+                            let snap = query_guest_agent(qp).await;
+                            let mut guard = running_map.lock().await;
+                            if let Some(entry) = guard.get_mut(&vid) {
+                                if entry.launch_id == launch_id && entry.state == VmState::Running {
+                                    entry.guest_snapshot = snap;
+                                }
+                            }
                         }
                     }
                 }
@@ -861,6 +961,16 @@ impl VmRuntimeManager {
         guard.get(vm_id).and_then(|r| r.spice_port)
     }
 
+    pub async fn spice_session_of(&self, vm_id: &str) -> Option<(u16, String)> {
+        let guard = self.running.lock().await;
+        guard.get(vm_id).and_then(|r| {
+            Some((
+                r.spice_port?,
+                r.spice_password.as_ref()?.expose().to_string(),
+            ))
+        })
+    }
+
     pub async fn share_port_of(&self, vm_id: &str) -> Option<u16> {
         self.share_servers.port_of(vm_id).await
     }
@@ -908,7 +1018,11 @@ impl VmRuntimeManager {
             guest_snapshot,
         )) = snap
         else {
-            return VmRuntimeStatus::stopped(vm.id.clone(), disk_bytes);
+            let mut status = VmRuntimeStatus::stopped(vm.id.clone(), disk_bytes);
+            if self.starting.lock().await.contains(&vm.id) {
+                status.state = VmState::Starting;
+            }
+            return status;
         };
 
         // Query real live QEMU process CPU % and RAM working set from OS
@@ -979,6 +1093,8 @@ impl VmRuntimeManager {
         for id in ids {
             let _ = self.force_stop(&id).await;
         }
+        self.display_proxies.stop_all().await;
+        self.share_servers.stop_all().await;
     }
 }
 

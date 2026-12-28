@@ -4,8 +4,14 @@ use crate::error::SecurityError;
 
 /// Wraps sensitive runtime credentials (such as per-session VNC passwords or
 /// WebSocket bearer tokens) so they are never accidentally logged or formatted.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct SecretString(String);
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
 
 impl SecretString {
     pub fn new(value: impl Into<String>) -> Self {
@@ -25,15 +31,25 @@ impl SecretString {
     }
 
     /// Generates an 8-character alphanumeric VNC session password suitable for
-    /// classic RFB VNCAuth (which enforces an 8-byte DES key limit).
+    /// classic RFB VNCAuth (which enforces an 8-byte DES key limit) using unbiased
+    /// rejection sampling.
     pub fn random_vnc_password() -> Result<Self, SecurityError> {
         const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-        let mut raw = [0u8; 8];
-        getrandom::getrandom(&mut raw).map_err(|e| SecurityError::EntropyFailure(e.to_string()))?;
-        let password: String = raw
-            .iter()
-            .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
-            .collect();
+        let limit = (256 / ALPHABET.len()) * ALPHABET.len();
+        let mut password = String::with_capacity(8);
+        let mut buf = [0u8; 16];
+        while password.len() < 8 {
+            getrandom::getrandom(&mut buf)
+                .map_err(|e| SecurityError::EntropyFailure(e.to_string()))?;
+            for &b in &buf {
+                if (b as usize) < limit {
+                    password.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                    if password.len() == 8 {
+                        break;
+                    }
+                }
+            }
+        }
         Ok(Self(password))
     }
 

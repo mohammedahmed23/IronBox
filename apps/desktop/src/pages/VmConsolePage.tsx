@@ -107,9 +107,11 @@ export function VmConsolePage({
   const isPaused = activeVm?.runtime.state === "paused";
 
   useEffect(() => {
+    let cancelled = false;
     setUsbMenuOpen(false);
+    setTicket(null);
+    setTelemetry(null);
     if (!activeVm) {
-      setTicket(null);
       return;
     }
     setScaling(activeVm.config.display.scaling);
@@ -121,11 +123,16 @@ export function VmConsolePage({
     ) {
       api
         .getDisplaySession(activeVm.config.id)
-        .then(setTicket)
-        .catch(() => setTicket(null));
-    } else {
-      setTicket(null);
+        .then((t) => {
+          if (!cancelled) setTicket(t);
+        })
+        .catch(() => {
+          if (!cancelled) setTicket(null);
+        });
     }
+    return () => {
+      cancelled = true;
+    };
   }, [activeVm?.config.id, activeVm?.runtime.state, activeVm?.runtime.ws_proxy_port]);
 
   // Real native Windows Explorer Drag-and-Drop onto VM Console window via Tauri 2
@@ -183,18 +190,26 @@ export function VmConsolePage({
     };
   }, [activeVm?.config.id, isAlive, notify]);
 
-  // Poll Serial Console output smoothly while drawer is open
+  // Poll Serial Console output smoothly while drawer is open (cancelling stale responses on VM switch)
   useEffect(() => {
+    setSerialText("");
     if (!serialOpen || !activeVm || !isAlive) return;
+    let cancelled = false;
+    const targetVmId = activeVm.config.id;
     const poll = () => {
       api
-        .readSerialConsole(activeVm.config.id)
-        .then(setSerialText)
+        .readSerialConsole(targetVmId)
+        .then((text) => {
+          if (!cancelled) setSerialText(text);
+        })
         .catch(() => {});
     };
     poll();
     const t = window.setInterval(poll, 750);
-    return () => window.clearInterval(t);
+    return () => {
+      cancelled = true;
+      window.clearInterval(t);
+    };
   }, [serialOpen, activeVm?.config.id, isAlive]);
 
   useEffect(() => {

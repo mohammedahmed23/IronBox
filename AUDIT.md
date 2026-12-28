@@ -8,7 +8,7 @@ This document summarizes the three-round internal code audit and automated adver
 - Tauri 2 host IPC commands, CSP (`tauri.conf.json`), and capabilities (`capabilities/default.json`)
 - React/TypeScript frontend and clean-room RFB 3.8 protocol parser
 
-## Verified Security Controls (12/12 Live Penetration Tests Passing)
+## Verified Security Controls (17/17 Live Penetration Tests Passing)
 
 | Test | Attack Surface | Verified Defenses |
 | --- | --- | --- |
@@ -24,6 +24,11 @@ This document summarizes the three-round internal code audit and automated adver
 | `sec_audit_chain_tamper_detection_and_multithreaded_integrity` | SHA-256 audit log | Serializes concurrent writers/readers under mutex (80 multi-threaded entries + live verifier, zero torn reads) and detects single-byte edits, line deletions, and line swaps. |
 | `sec_tauri_csp_and_capabilities_hardening_check` | Tauri desktop sandbox | Verifies strict CSP (`default-src 'self'`, `script-src 'self'`, loopback-only WS, no `unsafe-eval`) and least-privilege capabilities (no `shell:allow-execute`, no arbitrary `fs:allow-write`). |
 | `sec_live_whpx_vm_exposes_zero_non_loopback_ports_and_no_cli_secrets` | Live Windows WHPX runtime | Boots a live WHPX QEMU VM with QMP, VNC, WS proxy, QGA, serial, WebDAV, and L2 switch active, queries Windows `Get-NetTCPConnection`, and verifies 100% of ports listen exclusively on `127.0.0.1` / `::1` with zero secret leakage into logs. |
+| `sec_round3_untrusted_disk_imports_block_backing_files_and_vmdk_descriptors` | External disk & OVA/OVF/VBOX import | Rejects QCOW2/VMDK backing files, QCOW2 external `data-file`, VMDK text descriptors / multi-extent VMDKs, unrecognized formats, and >16 TiB virtual sizes before `qemu-img convert`, and pins `-f <format>`. |
+| `sec_round3_path_hygiene_preferences_binary_allowlist_and_vbox_unc_guard` | Path jail, Preferences & `.vbox` parser | Blocks UNC paths (`\\server\share`), device namespaces (`\\.\...`), trailing-space/dot reserved device names (`CON .qcow2`), arbitrary executable paths in Preferences, unsafe storage/transfer dirs (`.ssh`, OS dirs, IronBox metadata dir), dangling symlinks, and external/UNC `<HardDisk>` paths in `.vbox` XML. |
+| `sec_round3_ws_proxy_blocks_cswsh_origin_bad_host_wrong_path_and_dup_tokens` | Display WS proxy (CSWSH) | Enforces strict Tauri/local `Origin` allowlist, loopback `Host` header, exact `/rfb` path, duplicate-token rejection, `16`-conn cap, `10s` handshake timeout, and `16 MiB` WS frame cap. |
+| `sec_round3_webdav_chunked_streaming_te_cl_smuggling_and_double_slash` | Embedded WebDAV streaming & smuggling | Rejects `Transfer-Encoding` + `Content-Length` smuggling (`400`), unknown `Transfer-Encoding` (`501`), and body-bearing `GET`s (`400`) pre-read; streams fixed & `chunked` uploads atomically via temp file + rename with `120s` total deadline; handles `//` cleanly and hides escaping symlinks. |
+| `sec_round3_switch_per_port_mac_quota_dhcp_antispoof_ovf_and_spice_hardening` | L2 switch, DHCPv4, OVF & SPICE | Enforces `64`-MAC per-port switch quota (prevents CAM-flood eviction of peer VMs), rejects spoofed `chaddr != eth_src` DHCP frames & separates short-lived `DHCPOFFER`s from confirmed leases, fixes OVF UEFI false positives & PAX header-count bypass, brackets IPv6 `[::1]` port forwards, and enforces QMP ticketed authentication on External SPICE. |
 
 ## Static & Dependency Checks
 

@@ -28,8 +28,9 @@ use vm_network::{
     PcapCaptureStatus, ShareSessionTicket, SwitchMetrics,
 };
 use vm_security::{
-    validate_iso_path, validate_safe_identifier, validate_usb_hex_id, AuditEntry, AuditEventType,
-    AuditOutcome,
+    validate_host_transfer_file, validate_iso_path, validate_managed_storage_dir,
+    validate_named_executable_path, validate_path_within_root, validate_safe_identifier,
+    validate_usb_hex_id, AuditEntry, AuditEventType, AuditOutcome,
 };
 use vm_storage::{
     align_ram_mb, apply_offline_snapshot, check_disk, clone_disk, convert_raw_nvram_to_qcow2,
@@ -110,6 +111,57 @@ pub struct ImportVmRequest {
     pub acceleration: Option<AccelerationPolicy>,
 }
 
+// ---------------- Internal Security Helpers ----------------
+
+fn normalize_disk_cmp_path(p: &std::path::Path) -> String {
+    let resolved = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Returns the names of any other VMs that have a linked-clone disk backed by one of `disk_paths`.
+fn find_dependent_linked_clones(
+    store: &vm_core::MetadataStore,
+    owner_vm_id: &str,
+    disk_paths: &[PathBuf],
+) -> Vec<String> {
+    let target_set: std::collections::HashSet<String> = disk_paths
+        .iter()
+        .map(|p| normalize_disk_cmp_path(p))
+        .collect();
+    let mut dependents = Vec::new();
+    for other in store.list_vms().unwrap_or_default() {
+        if other.id == owner_vm_id {
+            continue;
+        }
+        let depends = other.disks.iter().any(|d| {
+            d.backing_file
+                .as_deref()
+                .map(|b| target_set.contains(&normalize_disk_cmp_path(b)))
+                .unwrap_or(false)
+        });
+        if depends {
+            dependents.push(other.name);
+        }
+    }
+    dependents
+}
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join(name))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
 // ---------------- Profiles & VMs ----------------
 
 #[tauri::command]
@@ -135,7 +187,7 @@ pub async fn open_official_os_download(os_profile: OsGuestProfileId) -> Result<S
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32.exe")
+        std::process::Command::new(system32_exe("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", &url])
             .stdin(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
@@ -288,6 +340,48 @@ pub async fn update_vm(
         return Err("Stop the VM before modifying hardware configuration (live ISO mount/eject is available from the VM Console).".into());
     }
     let prefs = state.preferences()?;
+    let existing = state.store.get_vm(&vm.id).map_err(|e| e.to_string())?;
+    let vm_dir = prefs.vm_storage_dir.join(&existing.id);
+
+    // Enforce strict per-VM disk & NVRAM ownership: callers cannot redirect disks to another
+    // VM's directory, add unmanaged disk paths, or strip linked-clone backing metadata.
+    let existing_disks: std::collections::HashMap<String, DiskConfig> = existing
+        .disks
+        .iter()
+        .map(|d| (d.id.clone(), d.clone()))
+        .collect();
+    for disk in &mut vm.disks {
+        let Some(orig) = existing_disks.get(&disk.id) else {
+            return Err(format!(
+                "Unknown disk '{}': attach new virtual disks via Add Secondary Disk.",
+                disk.id
+            ));
+        };
+        disk.path = orig.path.clone();
+        disk.format = orig.format;
+        disk.size_gb = orig.size_gb;
+        disk.backing_file = orig.backing_file.clone();
+        validate_path_within_root(&vm_dir, &disk.path).map_err(|e| {
+            format!(
+                "Disk '{}' path is outside this VM's managed directory: {e}",
+                disk.id
+            )
+        })?;
+    }
+    vm.nvram_path = match vm.firmware {
+        FirmwareMode::Bios => None,
+        FirmwareMode::Uefi | FirmwareMode::UefiSecureBoot => {
+            let chosen = existing
+                .nvram_path
+                .clone()
+                .unwrap_or_else(|| vm_dir.join("efivars.qcow2"));
+            validate_path_within_root(&vm_dir, &chosen)
+                .map_err(|e| format!("UEFI NVRAM path outside VM directory: {e}"))?;
+            Some(chosen)
+        }
+    };
+    vm.created_at = existing.created_at;
+
     let diag = collect_host_diagnostics(&prefs);
     vm.updated_at = Utc::now();
 
@@ -359,8 +453,8 @@ pub async fn clone_vm(
         );
     }
     let trimmed = clone_name.trim();
-    if trimmed.is_empty() || trimmed.len() > 80 {
-        return Err("Clone name must be between 1 and 80 characters.".into());
+    if trimmed.is_empty() || trimmed.len() > 80 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Clone name must be 1-80 printable characters.".into());
     }
 
     let is_linked = linked.unwrap_or(false);
@@ -369,6 +463,11 @@ pub async fn clone_vm(
     let qemu_img = state.resolve_qemu_img(&prefs).ok();
     if is_linked && qemu_img.is_none() {
         return Err("qemu-img is required to create a QCOW2 linked clone.".into());
+    }
+    if !is_linked && source.disks.iter().any(|d| d.backing_file.is_some()) && qemu_img.is_none() {
+        return Err(
+            "qemu-img is required to flatten a linked clone into a standalone full copy.".into(),
+        );
     }
 
     let new_id = Uuid::new_v4().to_string();
@@ -471,7 +570,11 @@ pub async fn inspect_import_source(
         .map(|s| s.to_ascii_lowercase());
 
     if matches!(ext.as_deref(), Some("ova") | Some("ovf")) {
-        let spec = inspect_ova_or_ovf(&input_path).map_err(|e| e.to_string())?;
+        let p_clone = input_path.clone();
+        let spec = tokio::task::spawn_blocking(move || inspect_ova_or_ovf(&p_clone))
+            .await
+            .map_err(|e| format!("Appliance inspection task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
         return Ok(ImportSourcePreview {
             source_kind: if spec.is_ova_archive {
                 "ova_appliance".into()
@@ -508,7 +611,11 @@ pub async fn inspect_import_source(
     }
 
     if ext.as_deref() == Some("vbox") {
-        let spec = parse_vbox_file(&input_path).map_err(|e| e.to_string())?;
+        let p_clone = input_path.clone();
+        let spec = tokio::task::spawn_blocking(move || parse_vbox_file(&p_clone))
+            .await
+            .map_err(|e| format!("VirtualBox XML inspection task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
         let mut warnings = spec.warnings;
         let mut disk_format = None;
         let mut virtual_size_bytes = None;
@@ -573,7 +680,7 @@ pub async fn inspect_import_source(
     }
     if info.backing_filename.is_some() {
         warnings.push(
-            "This disk references a backing file; qemu-img convert will flatten the chain into a standalone QCOW2 copy."
+            "Security block: this disk references an external backing file. Flatten/merge snapshots in the source hypervisor before importing into IronBox."
                 .into(),
         );
     }
@@ -641,7 +748,11 @@ pub async fn import_vm(
 
     // Pre-inspect source size before validation
     let virtual_gb = if is_ova_or_ovf {
-        let spec = inspect_ova_or_ovf(&request.source_disk_path).map_err(|e| e.to_string())?;
+        let p_clone = request.source_disk_path.clone();
+        let spec = tokio::task::spawn_blocking(move || inspect_ova_or_ovf(&p_clone))
+            .await
+            .map_err(|e| format!("Appliance inspection failed: {e}"))?
+            .map_err(|e| e.to_string())?;
         spec.disk_size_bytes
             .unwrap_or(20 * 1024 * 1024 * 1024)
             .div_ceil(1024 * 1024 * 1024)
@@ -864,33 +975,27 @@ pub async fn delete_vm(state: State<'_, AppState>, input: DeleteVmInput) -> Resu
 
     let prefs = state.preferences()?;
 
-    // Protect linked clones: refuse deleting backing disk files if any other VM depends on them!
+    // Protect linked clones (canonical + case-folded on Windows): refuse deleting backing disk files
+    // if any other VM depends on them, and delete disk files BEFORE erasing DB metadata so a locked
+    // file on Windows cannot orphan gigabytes while vanishing from the UI.
     if input.delete_disks {
-        let all_vms = state.store.list_vms().unwrap_or_default();
-        for other in all_vms {
-            if other.id == vm.id {
-                continue;
-            }
-            for odisk in &other.disks {
-                if let Some(ref backing) = odisk.backing_file {
-                    if vm.disks.iter().any(|d| &d.path == backing) {
-                        return Err(format!(
-                            "Cannot delete disk files for '{}' because linked clone '{}' depends on its backing disk. Delete or full-clone '{}' first, or delete '{}' while keeping disk files.",
-                            vm.name, other.name, other.name, vm.name
-                        ));
-                    }
-                }
-            }
+        let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+        let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+        if !dependents.is_empty() {
+            return Err(format!(
+                "Cannot delete disk files for '{}' because linked clone(s) [{}] depend on its backing disk. Delete or full-clone those VMs first, or delete '{}' while keeping disk files.",
+                vm.name,
+                dependents.join(", "),
+                vm.name
+            ));
         }
+
+        let vm_dir = prefs.vm_storage_dir.join(&vm.id);
+        delete_vm_directory_safely(&prefs.vm_storage_dir, &vm_dir, true)
+            .map_err(|e| format!("Failed to delete VM disk directory (VM kept in library): {e}"))?;
     }
 
     state.store.delete_vm(&vm.id).map_err(|e| e.to_string())?;
-
-    if input.delete_disks {
-        let vm_dir = prefs.vm_storage_dir.join(&vm.id);
-        delete_vm_directory_safely(&prefs.vm_storage_dir, &vm_dir, true)
-            .map_err(|e| format!("VM metadata removed, but disk deletion failed: {e}"))?;
-    }
 
     let _ = state.audit.record(
         AuditEventType::VmDeleted,
@@ -912,6 +1017,20 @@ pub async fn start_vm(
     vm_id: String,
 ) -> Result<VmRuntimeStatus, String> {
     let vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    let writable_paths: Vec<PathBuf> = vm
+        .disks
+        .iter()
+        .filter(|d| !d.read_only)
+        .map(|d| d.path.clone())
+        .collect();
+    let dependents = find_dependent_linked_clones(&state.store, &vm.id, &writable_paths);
+    if !dependents.is_empty() {
+        return Err(format!(
+            "Cannot boot '{}' while linked clone(s) [{}] depend on its writable backing disk (writing to a backing disk corrupts linked clones). Boot the linked clones, or convert them to full copies first.",
+            vm.name,
+            dependents.join(", ")
+        ));
+    }
     let prefs = state.preferences()?;
     let networks = state.store.list_networks().unwrap_or_default();
     match state.runtime.start_vm(&vm, &prefs, &networks).await {
@@ -1077,6 +1196,15 @@ pub async fn resize_vm_disk(
     let prefs = state.preferences()?;
     let qemu_img = state.resolve_qemu_img(&prefs)?;
     let mut vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+    let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+    if !dependents.is_empty() {
+        return Err(format!(
+            "Cannot resize '{}' while linked clone(s) [{}] depend on its backing disk.",
+            vm.name,
+            dependents.join(", ")
+        ));
+    }
     let primary = vm
         .disks
         .first_mut()
@@ -1180,11 +1308,32 @@ pub async fn convert_vm_nvram_to_qcow2(
         return Err("VM is using Legacy BIOS and does not have UEFI NVRAM.".into());
     }
 
+    if let Some(ref existing_nvram) = vm.nvram_path {
+        let already_qcow2 = existing_nvram
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("qcow2"))
+            .unwrap_or(false);
+        if already_qcow2 && existing_nvram.is_file() {
+            return Err(
+                "UEFI NVRAM is already stored as QCOW2 (efivars.qcow2); refusing to overwrite existing EFI variables."
+                    .into(),
+            );
+        }
+    }
+
     let target_qcow2 = prefs.vm_storage_dir.join(&vm.id).join("efivars.qcow2");
     let source_raw = vm
         .nvram_path
         .clone()
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) != Some("qcow2"))
+        .filter(|p| {
+            p.is_file()
+                && !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("qcow2"))
+                    .unwrap_or(false)
+        })
         .or_else(|| {
             if vm.firmware == FirmwareMode::UefiSecureBoot {
                 diag.qemu.firmware.ovmf_vars_secboot.clone().or(diag
@@ -1232,6 +1381,20 @@ pub async fn enable_localhost_rdp(
         return Err("Stop the VM before adding the loopback RDP port-forward rule.".into());
     }
     let mut vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    let port = host_port.unwrap_or(33890);
+    if port < 1024 {
+        return Err("Loopback RDP host port must be >= 1024.".into());
+    }
+    let port_conflict = vm.nics.iter().any(|n| {
+        n.port_forwards.iter().any(|r| {
+            r.guest_port != 3389 && r.protocol.eq_ignore_ascii_case("tcp") && r.host_port == port
+        })
+    });
+    if port_conflict {
+        return Err(format!(
+            "Host port tcp:{port} is already used by another port-forward rule on this VM."
+        ));
+    }
     let nat_nic = vm
         .nics
         .iter_mut()
@@ -1240,11 +1403,6 @@ pub async fn enable_localhost_rdp(
             "This VM has no NAT adapter. Add or switch a NIC to NAT mode to enable loopback RDP forwarding."
                 .to_string()
         })?;
-
-    let port = host_port.unwrap_or(33890);
-    if port < 1024 {
-        return Err("Loopback RDP host port must be >= 1024.".into());
-    }
     if let Some(existing) = nat_nic
         .port_forwards
         .iter_mut()
@@ -1301,7 +1459,7 @@ pub async fn launch_windows_rdp(
     let target = format!("127.0.0.1:{rdp_port}");
     #[cfg(windows)]
     {
-        std::process::Command::new("mstsc.exe")
+        std::process::Command::new(system32_exe("mstsc.exe"))
             .arg(format!("/v:{target}"))
             .stdin(std::process::Stdio::null())
             .spawn()
@@ -1323,22 +1481,44 @@ pub async fn launch_external_spice_viewer(
 ) -> Result<String, String> {
     let prefs = state.preferences()?;
     let diag = collect_host_diagnostics(&prefs);
-    let spice_port = state.runtime.spice_port_of(&vm_id).await.ok_or_else(|| {
-        "VM is not running in External SPICE mode. Switch Display Transport to External SPICE in VM Settings and start the VM."
-            .to_string()
-    })?;
+    let (spice_port, spice_password) =
+        state.runtime.spice_session_of(&vm_id).await.ok_or_else(|| {
+            "VM is not running in External SPICE mode. Switch Display Transport to External SPICE in VM Settings and start the VM."
+                .to_string()
+        })?;
     let viewer = diag.qemu.remote_viewer.ok_or_else(|| {
         format!(
-            "remote-viewer (Virt-Viewer) was not detected. Install Virt-Viewer and connect manually to spice://127.0.0.1:{spice_port}."
+            "remote-viewer (Virt-Viewer) was not detected. Install Virt-Viewer to connect to authenticated SPICE on 127.0.0.1:{spice_port}."
         )
     })?;
-    let uri = format!("spice://127.0.0.1:{spice_port}");
-    std::process::Command::new(&viewer)
-        .arg(&uri)
+
+    // Write a short-lived Virt-Viewer `.vv` ticket file with `delete-this-file=1` so the per-session
+    // SPICE ticket password is never passed on process command-line argv.
+    let runtime_dir = state.data_dir.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
+    let vv_path = runtime_dir.join(format!("spice-{}-{}.vv", vm_id, Uuid::new_v4()));
+    let vv_content = format!(
+        "[virt-viewer]\ntype=spice\nhost=127.0.0.1\nport={spice_port}\npassword={spice_password}\ndelete-this-file=1\n"
+    );
+    std::fs::write(&vv_path, vv_content.as_bytes()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&vv_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(e) = std::process::Command::new(&viewer)
+        .arg(&vv_path)
         .stdin(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to launch {}: {e}", viewer.display()))?;
-    Ok(format!("Launched {} -> {uri}", viewer.display()))
+    {
+        let _ = std::fs::remove_file(&vv_path);
+        return Err(format!("Failed to launch {}: {e}", viewer.display()));
+    }
+    Ok(format!(
+        "Launched authenticated {} -> 127.0.0.1:{spice_port}",
+        viewer.display()
+    ))
 }
 
 #[tauri::command]
@@ -1458,12 +1638,21 @@ pub async fn create_snapshot(
             .run_live_hmp_snapshot_cmd(&vm.id, &format!("savevm {}", input.name))
             .await
             .map_err(|e| e.to_string())?;
-        if resp.to_ascii_lowercase().contains("error") {
-            return Err(format!("QEMU savevm failed: {resp}"));
+        if !resp.trim().is_empty() {
+            return Err(format!("QEMU savevm failed: {}", resp.trim()));
         }
     } else {
         if !cap.offline_snapshots_supported {
             return Err(cap.blocking_reasons.join("\n"));
+        }
+        let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+        let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+        if !dependents.is_empty() {
+            return Err(format!(
+                "Cannot modify snapshots on '{}' while linked clone(s) [{}] depend on its backing disk.",
+                vm.name,
+                dependents.join(", ")
+            ));
         }
         let qemu_img = state.resolve_qemu_img(&prefs)?;
         let writable_disks: Vec<_> = vm
@@ -1547,10 +1736,19 @@ pub async fn restore_snapshot(
             .run_live_hmp_snapshot_cmd(&vm_id, &format!("loadvm {snapshot_name}"))
             .await
             .map_err(|e| e.to_string())?;
-        if resp.to_ascii_lowercase().contains("error") {
-            return Err(format!("QEMU loadvm failed: {resp}"));
+        if !resp.trim().is_empty() {
+            return Err(format!("QEMU loadvm failed: {}", resp.trim()));
         }
     } else {
+        let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+        let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+        if !dependents.is_empty() {
+            return Err(format!(
+                "Cannot restore snapshot on '{}' while linked clone(s) [{}] depend on its backing disk.",
+                vm.name,
+                dependents.join(", ")
+            ));
+        }
         let qemu_img = state.resolve_qemu_img(&prefs)?;
         let writable_disks: Vec<_> = vm
             .disks
@@ -1559,6 +1757,18 @@ pub async fn restore_snapshot(
             .collect();
         if writable_disks.is_empty() {
             return Err("VM has no writable QCOW2 disk.".to_string());
+        }
+        // Pre-verify every writable disk contains this snapshot to prevent partial multi-disk split-brain
+        for disk in &writable_disks {
+            let existing_snaps = list_qcow2_snapshots(&qemu_img, &prefs.vm_storage_dir, &disk.path)
+                .await
+                .map_err(|e| format!("Failed inspecting snapshots on '{}': {e}", disk.id))?;
+            if !existing_snaps.iter().any(|s| s.name == snapshot_name) {
+                return Err(format!(
+                    "Snapshot '{snapshot_name}' does not exist on disk '{}' (was it attached after this snapshot was taken?). Refusing partial restore to preserve multi-disk consistency.",
+                    disk.id
+                ));
+            }
         }
         for disk in writable_disks {
             apply_offline_snapshot(&qemu_img, &prefs.vm_storage_dir, &disk.path, &snapshot_name)
@@ -1585,18 +1795,31 @@ pub async fn delete_snapshot(
     validate_safe_identifier(&snapshot_name, 64).map_err(|e| e.to_string())?;
     let prefs = state.preferences()?;
     let vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
+    let cap = validate_snapshot_constraints(&vm);
     let running = state.runtime.is_running(&vm_id).await;
 
     if running {
+        if !cap.live_snapshots_supported {
+            return Err("Shut down the VM before deleting an offline QCOW2 snapshot.".into());
+        }
         let resp = state
             .runtime
             .run_live_hmp_snapshot_cmd(&vm_id, &format!("delvm {snapshot_name}"))
             .await
             .map_err(|e| e.to_string())?;
-        if resp.to_ascii_lowercase().contains("error") {
-            return Err(format!("QEMU delvm failed: {resp}"));
+        if !resp.trim().is_empty() {
+            return Err(format!("QEMU delvm failed: {}", resp.trim()));
         }
     } else {
+        let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+        let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+        if !dependents.is_empty() {
+            return Err(format!(
+                "Cannot delete snapshot on '{}' while linked clone(s) [{}] depend on its backing disk.",
+                vm.name,
+                dependents.join(", ")
+            ));
+        }
         let qemu_img = state.resolve_qemu_img(&prefs)?;
         let writable_disks: Vec<_> = vm
             .disks
@@ -1649,17 +1872,24 @@ pub async fn create_network(
     }
     let cidr_trimmed = input.cidr.trim();
     if matches!(input.mode, NetworkMode::Nat | NetworkMode::Isolated) {
+        let prefix_range = if input.mode == NetworkMode::Isolated && input.dhcp_enabled {
+            16..=29
+        } else {
+            8..=30
+        };
         let valid_cidr = cidr_trimmed
             .split_once('/')
             .and_then(|(ip_s, pfx_s)| {
                 let _ip: Ipv4Addr = ip_s.parse().ok()?;
                 let pfx: u8 = pfx_s.parse().ok()?;
-                (8..=30).contains(&pfx).then_some(())
+                prefix_range.contains(&pfx).then_some(())
             })
             .is_some();
         if !valid_cidr {
             return Err(format!(
-                "Invalid IPv4 CIDR '{cidr_trimmed}'. Expected e.g. '10.66.0.0/24' with prefix /8 to /30."
+                "Invalid IPv4 CIDR '{cidr_trimmed}'. Expected e.g. '10.66.0.0/24' with prefix /{} to /{}.",
+                prefix_range.start(),
+                prefix_range.end()
             ));
         }
     }
@@ -1689,6 +1919,40 @@ pub async fn create_network(
 
 #[tauri::command]
 pub async fn delete_network(state: State<'_, AppState>, network_id: String) -> Result<(), String> {
+    // Refuse deleting a network still referenced by any VM adapter or Cyber Lab group
+    let attached_vms: Vec<String> = state
+        .store
+        .list_vms()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|vm| {
+            vm.nics
+                .iter()
+                .any(|n| n.network_id.as_deref() == Some(network_id.as_str()))
+        })
+        .map(|vm| vm.name)
+        .collect();
+    if !attached_vms.is_empty() {
+        return Err(format!(
+            "Cannot delete virtual network '{network_id}' while still attached to VM(s): {}. Reassign their network adapters first.",
+            attached_vms.join(", ")
+        ));
+    }
+    let attached_labs: Vec<String> = state
+        .store
+        .list_labs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.network_id.as_deref() == Some(network_id.as_str()))
+        .map(|l| l.name)
+        .collect();
+    if !attached_labs.is_empty() {
+        return Err(format!(
+            "Cannot delete virtual network '{network_id}' while referenced by Cyber Lab(s): {}.",
+            attached_labs.join(", ")
+        ));
+    }
+
     // Validate & delete from SQLite FIRST so rejected deletes (e.g. built-in networks) never kill a live switch!
     state
         .store
@@ -1762,51 +2026,91 @@ pub async fn get_preferences(state: State<'_, AppState>) -> Result<AppPreference
 #[tauri::command]
 pub async fn save_preferences(
     state: State<'_, AppState>,
-    prefs: AppPreferences,
+    mut prefs: AppPreferences,
 ) -> Result<AppPreferences, String> {
     if prefs.vm_storage_dir.as_os_str().is_empty() {
         return Err("VM storage directory cannot be empty.".into());
     }
-    if let Some(ref p) = prefs.qemu_binary_path {
-        if !p.as_os_str().is_empty() && !p.is_file() {
-            return Err(format!(
-                "Configured QEMU binary does not exist: {}",
-                p.display()
-            ));
-        }
-    }
-    if let Some(ref p) = prefs.qemu_img_path {
-        if !p.as_os_str().is_empty() && !p.is_file() {
-            return Err(format!(
-                "Configured qemu-img binary does not exist: {}",
-                p.display()
-            ));
-        }
-    }
-    if let Some(ref p) = prefs.swtpm_path {
-        if !p.as_os_str().is_empty() && !p.is_file() {
-            return Err(format!(
-                "Configured swtpm binary does not exist: {}",
-                p.display()
-            ));
-        }
-    }
+    let clean_dir = validate_managed_storage_dir(&prefs.vm_storage_dir).map_err(|e| {
+        let _ = state.audit.record(
+            AuditEventType::SecurityViolation,
+            AuditOutcome::Denied,
+            None,
+            format!("Rejected unsafe vm_storage_dir in preferences: {e}"),
+        );
+        e.to_string()
+    })?;
+
+    let temp_dir_canon = std::env::temp_dir().canonicalize().ok();
+    let validate_opt_bin =
+        |opt: &mut Option<PathBuf>, allowed: &[&str], label: &str| -> Result<(), String> {
+            let Some(raw) = opt.as_ref() else {
+                return Ok(());
+            };
+            if raw.to_string_lossy().trim().is_empty() {
+                *opt = None;
+                return Ok(());
+            }
+            let canon = validate_named_executable_path(raw, allowed).map_err(|e| {
+                let _ = state.audit.record(
+                    AuditEventType::SecurityViolation,
+                    AuditOutcome::Denied,
+                    None,
+                    format!("Rejected unsafe {label} binary path: {e}"),
+                );
+                format!("Invalid {label} binary path: {e}")
+            })?;
+            // Never allow executing binaries located inside VM storage / guest dropzones or OS temp
+            if canon.starts_with(&clean_dir) {
+                return Err(format!(
+                    "Refusing to configure {label} inside the VM storage directory."
+                ));
+            }
+            if let Some(ref td) = temp_dir_canon {
+                if canon.starts_with(td) {
+                    return Err(format!(
+                        "Refusing to configure {label} inside the OS temporary directory."
+                    ));
+                }
+            }
+            *opt = Some(canon);
+            Ok(())
+        };
+
+    validate_opt_bin(
+        &mut prefs.qemu_binary_path,
+        &["qemu-system-x86_64.exe", "qemu-system-x86_64"],
+        "QEMU",
+    )?;
+    validate_opt_bin(
+        &mut prefs.qemu_img_path,
+        &["qemu-img.exe", "qemu-img"],
+        "qemu-img",
+    )?;
+    validate_opt_bin(&mut prefs.swtpm_path, &["swtpm.exe", "swtpm"], "swtpm")?;
+
     if let Some(ref p) = prefs.firmware_dir {
-        if !p.as_os_str().is_empty() && !p.is_dir() {
-            return Err(format!(
-                "Configured firmware directory does not exist: {}",
-                p.display()
-            ));
+        if p.to_string_lossy().trim().is_empty() {
+            prefs.firmware_dir = None;
+        } else {
+            let clean_fw = vm_security::canonicalize_for_create(p).map_err(|e| e.to_string())?;
+            if !clean_fw.is_dir() {
+                return Err(format!(
+                    "Configured firmware directory does not exist: {}",
+                    clean_fw.display()
+                ));
+            }
+            prefs.firmware_dir = Some(clean_fw);
         }
     }
-    let clean_dir =
-        vm_security::canonicalize_for_create(&prefs.vm_storage_dir).map_err(|e| e.to_string())?;
+
     std::fs::create_dir_all(&clean_dir).map_err(|e| {
         format!(
             "Cannot create VM storage directory '{}': {e}",
             clean_dir.display()
         )
     })?;
+    prefs.vm_storage_dir = clean_dir;
 
     state
         .store
@@ -2007,14 +2311,29 @@ pub async fn remove_vm_disk(
         .iter()
         .position(|d| d.id == disk_id)
         .ok_or_else(|| format!("Disk '{disk_id}' not found on VM."))?;
+
+    if delete_file {
+        let dependents = find_dependent_linked_clones(
+            &state.store,
+            &vm.id,
+            std::slice::from_ref(&vm.disks[pos].path),
+        );
+        if !dependents.is_empty() {
+            return Err(format!(
+                "Cannot delete disk '{}' because linked clone(s) [{}] depend on it.",
+                disk_id,
+                dependents.join(", ")
+            ));
+        }
+    }
+
     let removed = vm.disks.remove(pos);
     vm.updated_at = Utc::now();
     state.store.update_vm(&vm).map_err(|e| e.to_string())?;
 
     if delete_file {
-        if let Ok(canon) =
-            vm_security::validate_path_within_root(&prefs.vm_storage_dir, &removed.path)
-        {
+        let vm_dir = prefs.vm_storage_dir.join(&vm.id);
+        if let Ok(canon) = validate_path_within_root(&vm_dir, &removed.path) {
             if canon.is_file() {
                 let _ = std::fs::remove_file(canon);
             }
@@ -2128,13 +2447,18 @@ pub async fn transfer_file_to_vm(
     let prefs = state.preferences()?;
     let vm = state.store.get_vm(&vm_id).map_err(|e| e.to_string())?;
     let src = PathBuf::from(host_file_path.trim());
-    let canonical = src
-        .canonicalize()
-        .map_err(|e| format!("Source file cannot be accessed: {e}"))?;
-    if !canonical.is_file() {
-        return Err("Only regular files can be transferred into a VM.".into());
-    }
-    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    let canonical = validate_host_transfer_file(&src).map_err(|e| {
+        let _ = state.audit.record(
+            AuditEventType::SecurityViolation,
+            AuditOutcome::Denied,
+            Some(vm.id.clone()),
+            format!("Blocked sensitive host file transfer: {e}"),
+        );
+        e.to_string()
+    })?;
+    let meta = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|e| e.to_string())?;
     if meta.len() > 256 * 1024 * 1024 {
         return Err(
             "File exceeds the 256 MiB direct transfer limit; use a Shared Folder instead.".into(),
@@ -2149,10 +2473,16 @@ pub async fn transfer_file_to_vm(
 
     // Always place a copy inside the VM's managed WebDAV dropzone share (validated within root)
     let dropzone_dir = prefs.vm_storage_dir.join(&vm.id).join("dropzone");
-    std::fs::create_dir_all(&dropzone_dir).map_err(|e| e.to_string())?;
-    let dst = vm_security::validate_path_within_root(&dropzone_dir, &dropzone_dir.join(&filename))
+    tokio::fs::create_dir_all(&dropzone_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dst = validate_path_within_root(&dropzone_dir, &dropzone_dir.join(&filename))
         .map_err(|e| format!("Invalid dropped filename: {e}"))?;
-    std::fs::copy(&canonical, &dst).map_err(|e| e.to_string())?;
+    if normalize_disk_cmp_path(&canonical) != normalize_disk_cmp_path(&dst) {
+        tokio::fs::copy(&canonical, &dst)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let encoded_name = percent_encode_url_segment(&filename);
     let share_port = state.runtime.share_port_of(&vm.id).await;
@@ -2208,7 +2538,7 @@ pub async fn open_virtio_win_download() -> Result<String, String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32.exe")
+        std::process::Command::new(system32_exe("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", url])
             .stdin(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
@@ -2346,10 +2676,28 @@ pub async fn start_lab(state: State<'_, AppState>, lab_id: String) -> Result<Vec
             continue;
         }
         match state.store.get_vm(vid) {
-            Ok(vm) => match state.runtime.start_vm(&vm, &prefs, &networks).await {
-                Ok(_) => results.push(format!("{}: started", vm.name)),
-                Err(e) => results.push(format!("{}: failed ({e})", vm.name)),
-            },
+            Ok(vm) => {
+                let writable_paths: Vec<PathBuf> = vm
+                    .disks
+                    .iter()
+                    .filter(|d| !d.read_only)
+                    .map(|d| d.path.clone())
+                    .collect();
+                let dependents =
+                    find_dependent_linked_clones(&state.store, &vm.id, &writable_paths);
+                if !dependents.is_empty() {
+                    results.push(format!(
+                        "{}: skipped (backing disk used by linked clone(s): {})",
+                        vm.name,
+                        dependents.join(", ")
+                    ));
+                    continue;
+                }
+                match state.runtime.start_vm(&vm, &prefs, &networks).await {
+                    Ok(_) => results.push(format!("{}: started", vm.name)),
+                    Err(e) => results.push(format!("{}: failed ({e})", vm.name)),
+                }
+            }
             Err(e) => results.push(format!("{vid}: missing ({e})")),
         }
     }
@@ -2401,6 +2749,15 @@ pub async fn snapshot_lab(
             ));
             continue;
         }
+        let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+        let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+        if !dependents.is_empty() {
+            results.push(format!(
+                "{}: skipped (backing disk used by linked clones)",
+                vm.name
+            ));
+            continue;
+        }
         let writable_disks: Vec<_> = vm
             .disks
             .iter()
@@ -2443,6 +2800,12 @@ pub async fn snapshot_lab(
                 vm_state_bytes: 0,
                 parent_name,
             });
+            let _ = state.audit.record(
+                AuditEventType::SnapshotCreated,
+                AuditOutcome::Success,
+                Some(vm.id.clone()),
+                format!("Lab '{}' snapshotted '{}' as '{name}'", lab.name, vm.name),
+            );
             results.push(format!("{}: snapshotted '{name}'", vm.name));
         }
     }
@@ -2465,12 +2828,40 @@ pub async fn restore_lab_snapshot(
             let _ = state.runtime.force_stop(vid).await;
         }
         if let Ok(vm) = state.store.get_vm(vid) {
+            let disk_paths: Vec<PathBuf> = vm.disks.iter().map(|d| d.path.clone()).collect();
+            let dependents = find_dependent_linked_clones(&state.store, &vm.id, &disk_paths);
+            if !dependents.is_empty() {
+                results.push(format!(
+                    "{}: skipped (backing disk used by linked clones)",
+                    vm.name
+                ));
+                continue;
+            }
             let writable_disks: Vec<_> = vm
                 .disks
                 .iter()
                 .filter(|d| !d.read_only && d.format == DiskFormat::Qcow2)
                 .collect();
             if writable_disks.is_empty() {
+                continue;
+            }
+            // Pre-verify snapshot exists on every writable disk before reverting any disk
+            let mut missing_disk = None;
+            for disk in &writable_disks {
+                let has_snap = list_qcow2_snapshots(&qemu_img, &prefs.vm_storage_dir, &disk.path)
+                    .await
+                    .map(|list| list.iter().any(|s| s.name == snapshot_name))
+                    .unwrap_or(false);
+                if !has_snap {
+                    missing_disk = Some(disk.id.clone());
+                    break;
+                }
+            }
+            if let Some(disk_id) = missing_disk {
+                results.push(format!(
+                    "{}: skipped (snapshot '{snapshot_name}' missing on disk '{disk_id}')",
+                    vm.name
+                ));
                 continue;
             }
             let mut err_msg = None;
@@ -2488,7 +2879,18 @@ pub async fn restore_lab_snapshot(
                 }
             }
             match err_msg {
-                None => results.push(format!("{}: reverted to '{snapshot_name}'", vm.name)),
+                None => {
+                    let _ = state.audit.record(
+                        AuditEventType::SnapshotRestored,
+                        AuditOutcome::Success,
+                        Some(vm.id.clone()),
+                        format!(
+                            "Lab '{}' reverted '{}' to '{snapshot_name}'",
+                            lab.name, vm.name
+                        ),
+                    );
+                    results.push(format!("{}: reverted to '{snapshot_name}'", vm.name));
+                }
                 Some(e) => results.push(format!("{}: failed ({e})", vm.name)),
             }
         }

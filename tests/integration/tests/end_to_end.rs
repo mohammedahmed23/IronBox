@@ -354,9 +354,30 @@ async fn isolated_lab_switch_serves_live_dhcpv4_leases_over_loopback() {
     let mut reply = vec![0u8; u32::from_be_bytes(len_buf) as usize];
     guest.read_exact(&mut reply).await.unwrap();
 
-    // Verify DHCPOFFER gives 10.88.0.100 and SwitchMetrics exposes active lease + hostname
+    // Verify DHCPOFFER gives 10.88.0.100 (short-lived pending offer, not committed lease yet)
     let bootp_reply = &reply[14 + 20 + 8..];
     assert_eq!(&bootp_reply[16..20], &[10, 88, 0, 100]);
+    assert_eq!(&bootp_reply[240..243], &[53, 1, 2]); // DHCPOFFER
+
+    // Complete RFC 2131 DORA handshake with DHCPREQUEST (msg type 3) -> DHCPACK (msg type 5)
+    let mut req_frame = frame.clone();
+    // Option 53 value sits at offset 14 (eth) + 20 (ip) + 8 (udp) + 240 (bootp) + 2 = 284
+    req_frame[14 + 20 + 8 + 240 + 2] = 3; // DHCPREQUEST
+    guest
+        .write_all(&(req_frame.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    guest.write_all(&req_frame).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), guest.read_exact(&mut len_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ack_reply = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    guest.read_exact(&mut ack_reply).await.unwrap();
+    let ack_bootp = &ack_reply[14 + 20 + 8..];
+    assert_eq!(&ack_bootp[16..20], &[10, 88, 0, 100]);
+    assert_eq!(&ack_bootp[240..243], &[53, 1, 5]); // DHCPACK
 
     let metrics = switches.metrics_all().await;
     let m = metrics

@@ -10,6 +10,66 @@ use crate::error::BackendError;
 
 /// Maximum single QGA JSON response line accepted from an untrusted guest (1 MiB).
 const MAX_QGA_LINE_BYTES: usize = 1024 * 1024;
+const MAX_QGA_TELEMETRY_STR_LEN: usize = 255;
+const MAX_QGA_IP_ADDRS: usize = 16;
+
+fn random_sync_id() -> u32 {
+    if let Ok(tok) = vm_security::SecretString::random_hex(4) {
+        if let Ok(v) = u32::from_str_radix(tok.expose(), 16) {
+            let masked = v & 0x7fff_ffff;
+            if masked > 0 {
+                return masked;
+            }
+        }
+    }
+    12345
+}
+
+async fn qga_sync(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    timeout: Duration,
+) -> Result<(), BackendError> {
+    let sync_id = random_sync_id();
+    let payload = json!({ "execute": "guest-sync", "arguments": { "id": sync_id } });
+    let mut wire = serde_json::to_string(&payload)
+        .map_err(|e| BackendError::Qmp(format!("QGA serialize failed: {e}")))?;
+    wire.push('\n');
+    writer
+        .write_all(wire.as_bytes())
+        .await
+        .map_err(|e| BackendError::Qmp(format!("QGA write failed: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| BackendError::Qmp(format!("QGA flush failed: {e}")))?;
+
+    // Drain up to 8 stale buffered frames until the exact matching sync_id returns.
+    for _ in 0..8 {
+        let line = tokio::time::timeout(timeout, read_bounded_line(reader, MAX_QGA_LINE_BYTES))
+            .await
+            .map_err(|_| BackendError::Qmp("QGA sync timeout".into()))??;
+        let clean = line.trim_start_matches('\u{00ff}').trim();
+        if let Ok(val) = serde_json::from_str::<Value>(clean) {
+            if val.get("return").and_then(|v| v.as_u64()) == Some(u64::from(sync_id)) {
+                return Ok(());
+            }
+        }
+    }
+    Err(BackendError::Qmp(
+        "QGA guest-sync did not echo expected synchronization token".into(),
+    ))
+}
+
+fn sanitize_telemetry_str(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_QGA_TELEMETRY_STR_LEN)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuestAgentSnapshot {
@@ -111,18 +171,8 @@ pub async fn query_guest_agent(qga_port: u16) -> GuestAgentSnapshot {
     let mut reader = BufReader::new(r);
     let poll_timeout = Duration::from_millis(650);
 
-    // Sync & ping
-    let sync_id: u32 = 12345;
-    if qga_call(
-        &mut reader,
-        &mut w,
-        "guest-sync",
-        Some(json!({ "id": sync_id })),
-        poll_timeout,
-    )
-    .await
-    .is_err()
-    {
+    // Sync & verify exact echo token so stale buffered guest frames cannot desync replies
+    if qga_sync(&mut reader, &mut w, poll_timeout).await.is_err() {
         return GuestAgentSnapshot::default();
     }
 
@@ -145,7 +195,7 @@ pub async fn query_guest_agent(qga_port: u16) -> GuestAgentSnapshot {
         snap.hostname = h
             .get("host-name")
             .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+            .and_then(sanitize_telemetry_str);
     }
 
     if let Ok(os) = qga_call(&mut reader, &mut w, "guest-get-osinfo", None, poll_timeout).await {
@@ -153,7 +203,7 @@ pub async fn query_guest_agent(qga_port: u16) -> GuestAgentSnapshot {
             .get("pretty-name")
             .or_else(|| os.get("name"))
             .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+            .and_then(sanitize_telemetry_str);
     }
 
     if let Ok(ifaces) = qga_call(
@@ -166,7 +216,7 @@ pub async fn query_guest_agent(qga_port: u16) -> GuestAgentSnapshot {
     .await
     {
         if let Some(arr) = ifaces.as_array() {
-            for iface in arr {
+            'outer: for iface in arr {
                 let name = iface.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if name == "lo" || name.starts_with("Loopback") {
                     continue;
@@ -178,9 +228,17 @@ pub async fn query_guest_agent(qga_port: u16) -> GuestAgentSnapshot {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if ip_type == "ipv4" {
-                            if let Some(ip) = addr.get("ip-address").and_then(|v| v.as_str()) {
-                                if !ip.starts_with("127.") {
-                                    snap.ip_addresses.push(ip.to_string());
+                            if let Some(ip_str) = addr.get("ip-address").and_then(|v| v.as_str()) {
+                                if let Ok(parsed) = ip_str.parse::<std::net::Ipv4Addr>() {
+                                    if !parsed.is_loopback() {
+                                        let normalized = parsed.to_string();
+                                        if !snap.ip_addresses.contains(&normalized) {
+                                            snap.ip_addresses.push(normalized);
+                                            if snap.ip_addresses.len() >= MAX_QGA_IP_ADDRS {
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -200,7 +258,7 @@ pub async fn push_file_via_guest_agent(
     guest_path: &str,
     data: &[u8],
 ) -> Result<usize, BackendError> {
-    if guest_path.is_empty() || guest_path.contains('\0') {
+    if guest_path.is_empty() || guest_path.chars().any(|c| c.is_control()) {
         return Err(BackendError::Qmp("Invalid guest destination path".into()));
     }
     let stream = tokio::time::timeout(
@@ -216,14 +274,7 @@ pub async fn push_file_via_guest_agent(
     let mut reader = BufReader::new(r);
     let io_timeout = Duration::from_secs(3);
 
-    let _ = qga_call(
-        &mut reader,
-        &mut w,
-        "guest-sync",
-        Some(json!({ "id": 777 })),
-        io_timeout,
-    )
-    .await?;
+    qga_sync(&mut reader, &mut w, io_timeout).await?;
     let handle = qga_call(
         &mut reader,
         &mut w,
@@ -247,18 +298,37 @@ pub async fn push_file_via_guest_agent(
             io_timeout,
         )
         .await;
-        if let Err(e) = res {
-            let _ = qga_call(
-                &mut reader,
-                &mut w,
-                "guest-file-close",
-                Some(json!({ "handle": handle })),
-                io_timeout,
-            )
-            .await;
-            return Err(e);
+        match res {
+            Ok(ret) => {
+                let count = ret.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if count != chunk.len() {
+                    let _ = qga_call(
+                        &mut reader,
+                        &mut w,
+                        "guest-file-close",
+                        Some(json!({ "handle": handle })),
+                        io_timeout,
+                    )
+                    .await;
+                    return Err(BackendError::Qmp(format!(
+                        "QGA short write ({count}/{} bytes)",
+                        chunk.len()
+                    )));
+                }
+                written += count;
+            }
+            Err(e) => {
+                let _ = qga_call(
+                    &mut reader,
+                    &mut w,
+                    "guest-file-close",
+                    Some(json!({ "handle": handle })),
+                    io_timeout,
+                )
+                .await;
+                return Err(e);
+            }
         }
-        written += chunk.len();
     }
 
     let _ = qga_call(

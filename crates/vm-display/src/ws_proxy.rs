@@ -1,19 +1,25 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 use vm_security::{constant_time_eq, ensure_loopback_ip, SecretString};
 
 use crate::error::DisplayError;
+
+const MAX_PROXY_CONNS: usize = 16;
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Connection ticket returned over trusted local Tauri IPC to connect the embedded RFB viewer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,12 +74,13 @@ impl DisplayProxyManager {
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let expected_token = Arc::new(ws_token.clone());
+        let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNS));
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -84,16 +91,22 @@ impl DisplayProxyManager {
                                     warn!("Rejected non-loopback display WS peer: {peer}");
                                     continue;
                                 }
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    warn!("Display WS proxy reached max concurrent connections ({MAX_PROXY_CONNS}); shedding load.");
+                                    continue;
+                                };
                                 let tok = Arc::clone(&expected_token);
+                                let client_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = handle_ws_client(stream, vnc_port, tok).await {
+                                    let _permit = permit;
+                                    if let Err(e) = handle_ws_client(stream, proxy_port, vnc_port, tok, client_shutdown).await {
                                         debug!("Display WS proxy session ended: {e}");
                                     }
                                 });
                             }
                             Err(e) => {
                                 warn!("Display WS proxy accept error: {e}");
-                                break;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
@@ -113,7 +126,7 @@ impl DisplayProxyManager {
             protocol: "rfb-3.8-ws".into(),
         };
 
-        self.proxies.lock().await.insert(
+        if let Some(prev) = self.proxies.lock().await.insert(
             vm_id.to_string(),
             ActiveProxy {
                 proxy_port,
@@ -122,7 +135,9 @@ impl DisplayProxyManager {
                 vnc_password,
                 shutdown_tx,
             },
-        );
+        ) {
+            let _ = prev.shutdown_tx.send(true);
+        }
         Ok(ticket)
     }
 
@@ -147,41 +162,116 @@ impl DisplayProxyManager {
             let _ = active.shutdown_tx.send(true);
         }
     }
+
+    pub async fn stop_all(&self) {
+        let drained: Vec<ActiveProxy> = self.proxies.lock().await.drain().map(|(_, v)| v).collect();
+        for active in drained {
+            let _ = active.shutdown_tx.send(true);
+        }
+    }
 }
 
-fn extract_query_token(uri: &str) -> Option<&str> {
+fn extract_unique_query_token(uri: &str) -> Option<&str> {
     let query = uri.split_once('?')?.1;
+    let mut found: Option<&str> = None;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "token" {
-                return Some(v);
+                if found.is_some() {
+                    return None; // Reject duplicate token query parameter smuggling
+                }
+                found = Some(v);
             }
         }
     }
-    None
+    found
+}
+
+fn is_allowed_ws_host(host: &str, proxy_port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{proxy_port}")
+        || lower == format!("localhost:{proxy_port}")
+        || lower == format!("[::1]:{proxy_port}")
+}
+
+fn is_allowed_ws_origin(origin: &str, proxy_port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower == "http://tauri.localhost"
+        || lower == "https://tauri.localhost"
+        || lower == "tauri://localhost"
+        || lower == "http://localhost:1420"
+        || lower == "http://127.0.0.1:1420"
+        || lower == format!("http://127.0.0.1:{proxy_port}")
 }
 
 async fn handle_ws_client(
     stream: TcpStream,
+    proxy_port: u16,
     vnc_port: u16,
     expected_token: Arc<SecretString>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DisplayError> {
     let _ = stream.set_nodelay(true);
 
-    let ws_stream = tokio_tungstenite::accept_hdr_async(
-        stream,
-        move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            let uri = req.uri().to_string();
-            let provided = extract_query_token(&uri).unwrap_or("");
-            if !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes()) {
-                let mut err_resp = ErrorResponse::new(Some("Unauthorized display token".into()));
-                *err_resp.status_mut() = StatusCode::UNAUTHORIZED;
-                return Err(err_resp);
-            }
-            Ok(response)
-        },
+    let ws_cfg = WebSocketConfig {
+        max_message_size: Some(MAX_WS_FRAME_BYTES),
+        max_frame_size: Some(MAX_WS_FRAME_BYTES),
+        ..WebSocketConfig::default()
+    };
+
+    let ws_stream = tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_hdr_async_with_config(
+            stream,
+            move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                if req.uri().path() != "/rfb" {
+                    let mut err_resp = ErrorResponse::new(Some("Invalid display endpoint".into()));
+                    *err_resp.status_mut() = StatusCode::NOT_FOUND;
+                    return Err(err_resp);
+                }
+
+                // Enforce strict loopback Host header against DNS rebinding
+                let host_ok = req
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|h| is_allowed_ws_host(h, proxy_port))
+                    .unwrap_or(false);
+                if !host_ok {
+                    let mut err_resp = ErrorResponse::new(Some("Disallowed Host header".into()));
+                    *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                    return Err(err_resp);
+                }
+
+                // Enforce strict Origin allowlist against Cross-Site WebSocket Hijacking (CSWSH)
+                if let Some(origin_hdr) = req.headers().get("origin") {
+                    let ok = origin_hdr
+                        .to_str()
+                        .map(|o| is_allowed_ws_origin(o, proxy_port))
+                        .unwrap_or(false);
+                    if !ok {
+                        let mut err_resp =
+                            ErrorResponse::new(Some("Cross-origin WebSocket rejected".into()));
+                        *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(err_resp);
+                    }
+                }
+
+                let uri = req.uri().to_string();
+                let provided = extract_unique_query_token(&uri).unwrap_or("");
+                if !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes()) {
+                    let mut err_resp =
+                        ErrorResponse::new(Some("Unauthorized display token".into()));
+                    *err_resp.status_mut() = StatusCode::UNAUTHORIZED;
+                    return Err(err_resp);
+                }
+                Ok(response)
+            },
+            Some(ws_cfg),
+        ),
     )
     .await
+    .map_err(|_| DisplayError::Proxy("WebSocket handshake timed out".into()))?
     .map_err(|e| DisplayError::Proxy(format!("WebSocket handshake rejected: {e}")))?;
 
     let vnc_stream = TcpStream::connect(("127.0.0.1", vnc_port))
@@ -240,6 +330,12 @@ async fn handle_ws_client(
         }
         _ = &mut ws_to_tcp => {
             tcp_to_ws.abort();
+        }
+        res = shutdown_rx.changed() => {
+            if res.is_err() || *shutdown_rx.borrow() {
+                tcp_to_ws.abort();
+                ws_to_tcp.abort();
+            }
         }
     }
     Ok(())

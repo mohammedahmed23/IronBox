@@ -47,9 +47,19 @@ export function VmConsoleCanvas({
   const [canvasCursor, setCanvasCursor] = useState<string>("default");
 
   const buttonMaskRef = useRef(0);
-  const pressedKeysRef = useRef<Map<number, number>>(new Map());
+  const pressedKeysRef = useRef<Map<string, { keysym: number; scancode: number }>>(new Map());
   const pendingPointerRef = useRef<{ x: number; y: number; mask: number } | null>(null);
   const pointerRafRef = useRef<number | null>(null);
+  const clipboardEnabledRef = useRef(clipboardEnabled);
+  const callbacksRef = useRef({ onTelemetry, onClipboardFromGuest, onClientReady });
+
+  useEffect(() => {
+    clipboardEnabledRef.current = clipboardEnabled;
+  }, [clipboardEnabled]);
+
+  useEffect(() => {
+    callbacksRef.current = { onTelemetry, onClipboardFromGuest, onClientReady };
+  }, [onTelemetry, onClipboardFromGuest, onClientReady]);
 
   // Connect RFB client to local authenticated WebSocket proxy
   useEffect(() => {
@@ -68,11 +78,11 @@ export function VmConsoleCanvas({
         setExtDesktopSupported((prev) =>
           prev === t.extendedDesktopSizeSupported ? prev : t.extendedDesktopSizeSupported
         );
-        onTelemetry(t);
+        callbacksRef.current.onTelemetry(t);
       },
       onServerClipboard: (text) => {
-        if (clipboardEnabled) {
-          onClipboardFromGuest(text);
+        if (clipboardEnabledRef.current) {
+          callbacksRef.current.onClipboardFromGuest(text);
         }
       },
       onCursorChange: (cssCursor) => {
@@ -80,7 +90,7 @@ export function VmConsoleCanvas({
       },
     });
     clientRef.current = client;
-    onClientReady(client);
+    callbacksRef.current.onClientReady(client);
     client.connect(ticket.ws_url, ticket.vnc_password);
 
     return () => {
@@ -88,9 +98,14 @@ export function VmConsoleCanvas({
         window.cancelAnimationFrame(pointerRafRef.current);
         pointerRafRef.current = null;
       }
+      for (const { keysym, scancode } of pressedKeysRef.current.values()) {
+        client.sendKey(keysym, false, scancode);
+      }
+      pressedKeysRef.current.clear();
+      buttonMaskRef.current = 0;
       client.disconnect();
       clientRef.current = null;
-      onClientReady(null);
+      callbacksRef.current.onClientReady(null);
     };
   }, [ticket.ws_url, ticket.vnc_password]);
 
@@ -174,16 +189,18 @@ export function VmConsoleCanvas({
     Math.abs(canvasCssSize.h * dpr - guestSize.height) <= 2;
   const applyPixelCrisp = crispPixels && (scalingMode === "native_one_to_one" || isOneToOnePhysical);
 
-  // Keyboard capture & reliable release shortcut
+  // Keyboard capture & reliable release shortcut (keyed by physical e.code so Shift+Key
+  // release ordering never leaves shifted keys stuck down in the guest!)
   useEffect(() => {
     onInputCaptureChange(captured);
     if (!captured) return;
 
     const releaseAllHeldKeys = () => {
-      for (const [ks, scancode] of pressedKeysRef.current.entries()) {
-        clientRef.current?.sendKey(ks, false, scancode);
+      for (const { keysym, scancode } of pressedKeysRef.current.values()) {
+        clientRef.current?.sendKey(keysym, false, scancode);
       }
       pressedKeysRef.current.clear();
+      buttonMaskRef.current = 0;
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -204,7 +221,8 @@ export function VmConsoleCanvas({
         e.preventDefault();
         e.stopPropagation();
         const effectiveKs = ks ?? 0;
-        pressedKeysRef.current.set(effectiveKs, scancode);
+        const mapKey = e.code || `ks:${effectiveKs}`;
+        pressedKeysRef.current.set(mapKey, { keysym: effectiveKs, scancode });
         clientRef.current?.sendKey(effectiveKs, true, scancode);
       }
     };
@@ -212,12 +230,15 @@ export function VmConsoleCanvas({
     const handleKeyUp = (e: KeyboardEvent) => {
       const ks = keyboardEventToKeysym(e);
       const scancode = keyboardCodeToXtScancode(e.code);
-      if (ks !== null || scancode > 0) {
+      const mapKey = e.code || `ks:${ks ?? 0}`;
+      const recorded = pressedKeysRef.current.get(mapKey);
+      if (recorded || ks !== null || scancode > 0) {
         e.preventDefault();
         e.stopPropagation();
-        const effectiveKs = ks ?? 0;
-        pressedKeysRef.current.delete(effectiveKs);
-        clientRef.current?.sendKey(effectiveKs, false, scancode);
+        pressedKeysRef.current.delete(mapKey);
+        const releaseKs = recorded ? recorded.keysym : ks ?? 0;
+        const releaseSc = recorded ? recorded.scancode : scancode;
+        clientRef.current?.sendKey(releaseKs, false, releaseSc);
       }
     };
 
@@ -239,6 +260,7 @@ export function VmConsoleCanvas({
     window.addEventListener("blur", handleBlur);
     window.addEventListener("mousedown", handleOutsideMouseDown, { capture: true });
     return () => {
+      releaseAllHeldKeys();
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
       window.removeEventListener("keyup", handleKeyUp, { capture: true });
       window.removeEventListener("blur", handleBlur);

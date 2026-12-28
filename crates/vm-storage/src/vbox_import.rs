@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vm_core::{DiskBus, FirmwareMode, NetworkMode, NicModel, OsGuestProfileId};
-use vm_security::{validate_import_disk_path, validate_vbox_file_path};
+use vm_security::{validate_import_disk_path, validate_path_within_root, validate_vbox_file_path};
 
 use crate::error::StorageError;
 
@@ -152,23 +152,35 @@ pub fn parse_vbox_xml(
         })
         .or_else(|| hard_disk_tags.first().copied());
 
-    let primary_disk_path = selected_disk_tag
-        .and_then(|tag| get_attr(tag, "location"))
-        .map(|loc| {
-            let p = PathBuf::from(&loc);
-            if p.is_absolute() {
-                p
-            } else {
-                base_dir.join(p)
+    let mut primary_disk_path = None;
+    if let Some(loc) = selected_disk_tag.and_then(|tag| get_attr(tag, "location")) {
+        let raw_loc = PathBuf::from(&loc);
+        // Reject UNC network paths, absolute external paths, and parent traversals in untrusted
+        // `.vbox` XML to prevent automatic outbound SMB / Net-NTLMv2 leaks or cross-directory reads.
+        if raw_loc.is_absolute()
+            || loc.starts_with(r"\\")
+            || loc.starts_with("//")
+            || loc.contains("..")
+        {
+            warnings.push(format!(
+                "Ignored external or absolute HardDisk path '{loc}' in .vbox XML for security. Browse and select the local .vdi/.vmdk file directly if intentional."
+            ));
+        } else {
+            let joined = base_dir.join(&raw_loc);
+            match validate_path_within_root(base_dir, &joined)
+                .and_then(|jailed| validate_import_disk_path(&jailed))
+            {
+                Ok(validated) => primary_disk_path = Some(validated),
+                Err(_) => {
+                    warnings.push(format!(
+                        "Referenced disk '{loc}' was not found as a valid local disk inside the .vbox directory. Browse and select the disk file directly instead."
+                    ));
+                }
             }
-        })
-        .and_then(|candidate| {
-            validate_import_disk_path(&candidate)
-                .ok()
-                .or(Some(candidate))
-        });
+        }
+    }
 
-    if primary_disk_path.is_none() {
+    if primary_disk_path.is_none() && warnings.is_empty() {
         warnings.push(
             "Could not automatically locate a HardDisk entry inside this .vbox file. Select the .vdi/.vmdk file directly instead."
                 .into(),
@@ -395,15 +407,19 @@ fn extract_element_blocks<'a>(xml: &'a str, tag_name: &str) -> Vec<ElementBlock<
 fn strip_element_block(xml: &str, tag_name: &str) -> String {
     let open_needle = format!("<{tag_name}");
     let close_needle = format!("</{tag_name}>");
-    let mut out = xml.to_string();
-    while let Some(start) = out.find(&open_needle) {
-        if let Some(close_rel) = out[start..].find(&close_needle) {
-            let end = start + close_rel + close_needle.len();
-            out.replace_range(start..end, "");
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    while let Some(rel_start) = xml[cursor..].find(&open_needle) {
+        let start = cursor + rel_start;
+        out.push_str(&xml[cursor..start]);
+        if let Some(close_rel) = xml[start..].find(&close_needle) {
+            cursor = start + close_rel + close_needle.len();
         } else {
-            break;
+            out.push_str(&xml[start..]);
+            return out;
         }
     }
+    out.push_str(&xml[cursor..]);
     out
 }
 

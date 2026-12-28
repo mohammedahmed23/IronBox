@@ -175,6 +175,8 @@ export function VmLibraryPage({
             {filtered.map((item) => {
               const { config, runtime } = item;
               const isRunning = runtime.state === "running" || runtime.state === "paused";
+              const isTransitioning =
+                runtime.state === "starting" || runtime.state === "stopping";
               const isPaused = runtime.state === "paused";
               const primaryDisk = config.disks[0];
               const isLinkedClone = Boolean(primaryDisk?.backing_file);
@@ -333,6 +335,19 @@ export function VmLibraryPage({
                           <Square size={14} />
                         </button>
                       </div>
+                    ) : isTransitioning ? (
+                      <div className="row" style={{ gap: 6, flex: 1, justifyContent: "space-between" }}>
+                        <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                          {runtime.state === "starting" ? "Starting machine..." : "Stopping machine..."}
+                        </span>
+                        <button
+                          className="btn btn-sm btn-icon btn-danger"
+                          onClick={() => onForceStop(config.id)}
+                          title="Force power off"
+                        >
+                          <Square size={14} />
+                        </button>
+                      </div>
                     ) : (
                       <>
                         <button
@@ -425,6 +440,8 @@ export function VmLibraryPage({
                     const { config, runtime } = item;
                     const isRunning =
                       runtime.state === "running" || runtime.state === "paused";
+                    const isTransitioning =
+                      runtime.state === "starting" || runtime.state === "stopping";
                     const isPaused = runtime.state === "paused";
                     const primaryDisk = config.disks[0];
                     return (
@@ -484,6 +501,14 @@ export function VmLibraryPage({
                                   <Square size={13} />
                                 </button>
                               </>
+                            ) : isTransitioning ? (
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => onForceStop(config.id)}
+                                title="Force power off"
+                              >
+                                <Square size={13} /> Stop
+                              </button>
                             ) : (
                               <>
                                 <button

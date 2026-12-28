@@ -53,7 +53,17 @@ fn discover_windows_usb_devices() -> Vec<HostUsbDevice> {
     let ps = "Get-PnpDevice -Class USB -PresentOnly -ErrorAction SilentlyContinue | \
               Where-Object { $_.InstanceId -match 'VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}' } | \
               Select-Object FriendlyName, InstanceId, Status | ConvertTo-Json -Compress";
-    let output = std::process::Command::new("powershell.exe")
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let output = std::process::Command::new(ps_exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
         .stdin(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)

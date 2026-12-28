@@ -204,6 +204,20 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Sets the per-session SPICE ticket password dynamically via QMP so SPICE never runs unauthenticated.
+    pub async fn set_spice_password(&self, password: &SecretString) -> Result<(), BackendError> {
+        let _ = self
+            .execute(
+                "set_password",
+                Some(json!({
+                    "protocol": "spice",
+                    "password": password.expose(),
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Sends an ACPI power button signal for graceful guest OS shutdown.
     pub async fn system_powerdown(&self) -> Result<(), BackendError> {
         let _ = self.execute("system_powerdown", None).await?;

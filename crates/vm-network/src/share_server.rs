@@ -19,6 +19,7 @@ use crate::error::NetworkError;
 const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per single HTTP PUT/POST
 const MAX_CONCURRENT_CONNS: usize = 64;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const UPLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(50);
 const SHARE_USERNAME: &str = "ironbox";
 
@@ -101,8 +102,8 @@ impl SharedFolderServerManager {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -127,7 +128,7 @@ impl SharedFolderServerManager {
                             }
                             Err(e) => {
                                 warn!("Shared folder accept error: {e}");
-                                break;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
@@ -136,7 +137,7 @@ impl SharedFolderServerManager {
         });
 
         let ticket = build_share_ticket(vm_id, port, &username, &password);
-        self.servers.lock().await.insert(
+        if let Some(prev) = self.servers.lock().await.insert(
             vm_id.to_string(),
             ActiveShareServer {
                 port,
@@ -144,7 +145,9 @@ impl SharedFolderServerManager {
                 password,
                 shutdown_tx,
             },
-        );
+        ) {
+            let _ = prev.shutdown_tx.send(true);
+        }
         Ok(ticket)
     }
 
@@ -161,6 +164,14 @@ impl SharedFolderServerManager {
 
     pub async fn stop_for_vm(&self, vm_id: &str) {
         if let Some(srv) = self.servers.lock().await.remove(vm_id) {
+            let _ = srv.shutdown_tx.send(true);
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        let drained: Vec<ActiveShareServer> =
+            self.servers.lock().await.drain().map(|(_, s)| s).collect();
+        for srv in drained {
             let _ = srv.shutdown_tx.send(true);
         }
     }
@@ -331,6 +342,7 @@ async fn handle_http_connection(
     let raw_target = parts.next().unwrap_or("/");
 
     let mut content_length: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
     let mut depth = "1".to_string();
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
@@ -367,6 +379,13 @@ async fn handle_http_connection(
                     }
                     content_length = Some(parsed);
                 }
+                "transfer-encoding" => {
+                    let lower = val.to_ascii_lowercase();
+                    transfer_encoding = Some(match transfer_encoding {
+                        Some(prev) => format!("{prev},{lower}"),
+                        None => lower,
+                    });
+                }
                 "depth" => depth = val.to_string(),
                 "host" => {
                     if host_header.is_some() {
@@ -388,6 +407,33 @@ async fn handle_http_connection(
             }
         }
     }
+
+    // RFC 9112 §6.3 anti-smuggling: never accept both Transfer-Encoding and Content-Length.
+    if transfer_encoding.is_some() && content_length.is_some() {
+        write_simple_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"Conflicting Transfer-Encoding and Content-Length headers",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let is_chunked = match transfer_encoding.as_deref() {
+        None => false,
+        Some(te) if te.trim() == "chunked" => true,
+        Some(_) => {
+            write_simple_response(
+                &mut stream,
+                "501 Not Implemented",
+                "text/plain",
+                b"Unsupported Transfer-Encoding (only chunked is supported)",
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     // 1. Anti-DNS-Rebinding: enforce strict loopback / QEMU SLIRP Host header
     let Some(ref host_val) = host_header else {
@@ -459,37 +505,25 @@ async fn handle_http_connection(
         return Ok(());
     }
 
-    // Read remaining request body if present (per-chunk timeout against stalled uploads)
-    let mut body = raw[header_end..].to_vec();
-    while body.len() < content_length {
-        let to_read = (content_length - body.len()).min(64 * 1024);
-        let mut chunk = vec![0u8; to_read];
-        let Ok(read_res) = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.read(&mut chunk)).await
-        else {
-            let _ = write_simple_response(
-                &mut stream,
-                "408 Request Timeout",
-                "text/plain",
-                b"Request body timeout",
-            )
-            .await;
-            return Ok(());
-        };
-        let n = read_res?;
-        if n == 0 {
-            let _ = write_simple_response(
+    // Reject request bodies on non-upload methods BEFORE reading any bytes (prevents RAM/IO DoS
+    // on read-only endpoints and GET/HEAD/DELETE/MKCOL/OPTIONS/PROPFIND).
+    if !matches!(method.as_str(), "PUT" | "POST") && (content_length > 0 || is_chunked) {
+        if method == "PROPFIND" && content_length <= 64 * 1024 && !is_chunked {
+            // Standard WebDAV clients (e.g., davfs2 / Windows WebClient) send a tiny XML propfind body;
+            // we ignore the body safely without allocating large buffers.
+        } else {
+            write_simple_response(
                 &mut stream,
                 "400 Bad Request",
                 "text/plain",
-                b"Incomplete request body",
+                b"Unexpected request body for this HTTP method",
             )
-            .await;
+            .await?;
             return Ok(());
         }
-        body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(content_length);
 
+    let initial_body = &raw[header_end..];
     let path_only = raw_target.split('?').next().unwrap_or("/");
     let decoded = percent_decode(path_only);
 
@@ -504,8 +538,7 @@ async fn handle_http_connection(
             Connection: close\r\n\r\n"
         );
         stream.write_all(resp.as_bytes()).await?;
-        let _ = stream.flush().await;
-        let _ = stream.shutdown().await;
+        finish_and_drain(&mut stream).await;
         return Ok(());
     }
 
@@ -520,16 +553,24 @@ async fn handle_http_connection(
                 xml.as_bytes(),
             )
             .await?;
-        } else {
+        } else if matches!(method.as_str(), "GET" | "HEAD") {
             let html = build_root_html(folders, port, &ctx.username);
             write_html_response(&mut stream, &html, method == "HEAD").await?;
+        } else {
+            write_simple_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain",
+                b"Method not allowed on share root index",
+            )
+            .await?;
         }
         return Ok(());
     }
 
-    // Split `<share_name>/<relative_subpath>`
+    // Split `<share_name>/<relative_subpath>` and normalize repeated leading slashes (e.g. `//`)
     let (share_name, rel_sub) = match trimmed.split_once('/') {
-        Some((s, r)) => (s, r),
+        Some((s, r)) => (s, r.trim_start_matches('/')),
         None => (trimmed, ""),
     };
 
@@ -592,7 +633,15 @@ async fn handle_http_connection(
     match method.as_str() {
         "GET" | "HEAD" => {
             if resolved.is_dir() {
-                let html = build_dir_html(folder, rel_sub, &resolved);
+                let folder_clone = folder.clone();
+                let rel_owned = rel_sub.to_string();
+                let resolved_clone = resolved.clone();
+                let root_clone = canonical_root.clone();
+                let html = tokio::task::spawn_blocking(move || {
+                    build_dir_html(&folder_clone, &rel_owned, &resolved_clone, &root_clone)
+                })
+                .await
+                .unwrap_or_else(|_| "<html><body>Error reading directory</body></html>".into());
                 write_html_response(&mut stream, &html, method == "HEAD").await?;
             } else if resolved.is_file() {
                 let meta = tokio::fs::metadata(&resolved).await?;
@@ -612,7 +661,12 @@ async fn handle_http_connection(
                     Content-Length: {len}\r\n\
                     Connection: close\r\n\r\n"
                 );
-                stream.write_all(hdr.as_bytes()).await?;
+                if tokio::time::timeout(HTTP_IO_TIMEOUT, stream.write_all(hdr.as_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
                 if method == "GET" {
                     let mut f = tokio::fs::File::open(&resolved).await?;
                     let mut buf = vec![0u8; 64 * 1024];
@@ -621,10 +675,15 @@ async fn handle_http_connection(
                         if n == 0 {
                             break;
                         }
-                        stream.write_all(&buf[..n]).await?;
+                        match tokio::time::timeout(HTTP_IO_TIMEOUT, stream.write_all(&buf[..n]))
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => return Ok(()),
+                        }
                     }
                 }
-                let _ = stream.flush().await;
+                let _ = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.flush()).await;
                 let _ = stream.shutdown().await;
             } else {
                 write_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not found")
@@ -637,7 +696,22 @@ async fn handle_http_connection(
                     .await?;
                 return Ok(());
             }
-            let xml = build_path_propfind_xml(share_name, rel_sub, &resolved, depth != "0");
+            let share_owned = share_name.to_string();
+            let rel_owned = rel_sub.to_string();
+            let resolved_clone = resolved.clone();
+            let root_clone = canonical_root.clone();
+            let include_children = depth != "0";
+            let xml = tokio::task::spawn_blocking(move || {
+                build_path_propfind_xml(
+                    &share_owned,
+                    &rel_owned,
+                    &resolved_clone,
+                    &root_clone,
+                    include_children,
+                )
+            })
+            .await
+            .unwrap_or_default();
             write_simple_response(
                 &mut stream,
                 "207 Multi-Status",
@@ -667,11 +741,89 @@ async fn handle_http_connection(
                 .await?;
                 return Ok(());
             }
-            if let Some(parent) = resolved.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+            // Defense-in-depth: refuse writing through an existing symlink target.
+            if let Ok(sym_meta) = tokio::fs::symlink_metadata(&resolved).await {
+                if sym_meta.file_type().is_symlink() {
+                    write_simple_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        b"Refusing to write through symbolic link",
+                    )
+                    .await?;
+                    return Ok(());
+                }
             }
-            tokio::fs::write(&resolved, &body).await?;
-            write_simple_response(&mut stream, "201 Created", "text/plain", b"Uploaded").await?;
+            let Some(parent) = resolved.parent() else {
+                write_simple_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    b"Invalid upload target",
+                )
+                .await?;
+                return Ok(());
+            };
+            tokio::fs::create_dir_all(parent).await?;
+
+            // Stream upload body in bounded 64 KiB chunks into a unique staging file, then
+            // atomically rename into place (zero multi-MB heap buffering & no partial overwrites).
+            let nonce = SecretString::random_hex(8)
+                .map(|s| s.expose().to_string())
+                .unwrap_or_else(|_| format!("{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+            let tmp_path = parent.join(format!(".ironbox-upload-{nonce}.tmp"));
+
+            let stream_res = if is_chunked {
+                stream_chunked_upload_to_file(&mut stream, initial_body, &tmp_path).await
+            } else {
+                stream_fixed_upload_to_file(&mut stream, initial_body, content_length, &tmp_path)
+                    .await
+            };
+
+            match stream_res {
+                Ok(()) => {
+                    if let Err(e) = tokio::fs::rename(&tmp_path, &resolved).await {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(NetworkError::Io(e));
+                    }
+                    write_simple_response(&mut stream, "201 Created", "text/plain", b"Uploaded")
+                        .await?;
+                }
+                Err(UploadFailure::BadRequest(msg)) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = write_simple_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        msg.as_bytes(),
+                    )
+                    .await;
+                }
+                Err(UploadFailure::TooLarge) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = write_simple_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        "text/plain",
+                        b"Upload exceeds 256 MiB limit",
+                    )
+                    .await;
+                }
+                Err(UploadFailure::Timeout) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = write_simple_response(
+                        &mut stream,
+                        "408 Request Timeout",
+                        "text/plain",
+                        b"Request body timeout",
+                    )
+                    .await;
+                }
+                Err(UploadFailure::Io(e)) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(NetworkError::Io(e));
+                }
+            }
         }
         "MKCOL" => {
             if folder.read_only {
@@ -683,6 +835,18 @@ async fn handle_http_connection(
                 )
                 .await?;
                 return Ok(());
+            }
+            if let Ok(sym_meta) = tokio::fs::symlink_metadata(&resolved).await {
+                if sym_meta.file_type().is_symlink() {
+                    write_simple_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        b"Refusing to create directory through symbolic link",
+                    )
+                    .await?;
+                    return Ok(());
+                }
             }
             tokio::fs::create_dir_all(&resolved).await?;
             write_simple_response(
@@ -714,6 +878,18 @@ async fn handle_http_connection(
                 .await?;
                 return Ok(());
             }
+            if let Ok(sym_meta) = tokio::fs::symlink_metadata(&resolved).await {
+                if sym_meta.file_type().is_symlink() {
+                    write_simple_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        b"Refusing to delete symbolic link",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
             if resolved.is_dir() {
                 tokio::fs::remove_dir_all(&resolved).await?;
             } else if resolved.is_file() {
@@ -732,6 +908,161 @@ async fn handle_http_connection(
         }
     }
 
+    Ok(())
+}
+
+enum UploadFailure {
+    BadRequest(&'static str),
+    TooLarge,
+    Timeout,
+    Io(std::io::Error),
+}
+
+async fn stream_fixed_upload_to_file(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    content_length: usize,
+    tmp_path: &Path,
+) -> Result<(), UploadFailure> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .await
+        .map_err(UploadFailure::Io)?;
+
+    let total_deadline = tokio::time::Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let first_take = initial.len().min(content_length);
+    if first_take > 0 {
+        file.write_all(&initial[..first_take])
+            .await
+            .map_err(UploadFailure::Io)?;
+    }
+
+    let mut received = first_take;
+    let mut buf = vec![0u8; 64 * 1024];
+    while received < content_length {
+        let rem_deadline = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem_deadline.is_zero() {
+            return Err(UploadFailure::Timeout);
+        }
+        let step_timeout = HTTP_IO_TIMEOUT.min(rem_deadline);
+        let to_read = (content_length - received).min(buf.len());
+        let read_res = tokio::time::timeout(step_timeout, stream.read(&mut buf[..to_read]))
+            .await
+            .map_err(|_| UploadFailure::Timeout)?;
+        let n = read_res.map_err(UploadFailure::Io)?;
+        if n == 0 {
+            return Err(UploadFailure::BadRequest("Incomplete request body"));
+        }
+        file.write_all(&buf[..n]).await.map_err(UploadFailure::Io)?;
+        received += n;
+    }
+    file.flush().await.map_err(UploadFailure::Io)?;
+    Ok(())
+}
+
+async fn read_more_chunked(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    net_buf: &mut [u8],
+    total_deadline: tokio::time::Instant,
+) -> Result<usize, UploadFailure> {
+    let rem = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err(UploadFailure::Timeout);
+    }
+    let step = HTTP_IO_TIMEOUT.min(rem);
+    let n = tokio::time::timeout(step, stream.read(net_buf))
+        .await
+        .map_err(|_| UploadFailure::Timeout)?
+        .map_err(UploadFailure::Io)?;
+    if n > 0 {
+        pending.extend_from_slice(&net_buf[..n]);
+    }
+    Ok(n)
+}
+
+async fn stream_chunked_upload_to_file(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    tmp_path: &Path,
+) -> Result<(), UploadFailure> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .await
+        .map_err(UploadFailure::Io)?;
+
+    let total_deadline = tokio::time::Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let mut pending = initial.to_vec();
+    let mut total_written: usize = 0;
+    let mut net_buf = vec![0u8; 64 * 1024];
+
+    loop {
+        // Read chunk-size line terminated by `\r\n`
+        let line_end = loop {
+            if let Some(pos) = find_subsequence(&pending, b"\r\n") {
+                break pos;
+            }
+            if pending.len() > 4096 {
+                return Err(UploadFailure::BadRequest("Invalid chunked size header"));
+            }
+            let n = read_more_chunked(stream, &mut pending, &mut net_buf, total_deadline).await?;
+            if n == 0 {
+                return Err(UploadFailure::BadRequest("Unexpected EOF in chunk header"));
+            }
+        };
+
+        let size_line = String::from_utf8_lossy(&pending[..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| UploadFailure::BadRequest("Invalid hex chunk size"))?;
+        pending.drain(..line_end + 2);
+
+        if chunk_size == 0 {
+            // Terminal chunk received
+            break;
+        }
+        if total_written.saturating_add(chunk_size) > MAX_UPLOAD_BYTES {
+            return Err(UploadFailure::TooLarge);
+        }
+
+        let mut remaining_chunk = chunk_size;
+        while remaining_chunk > 0 {
+            if pending.is_empty() {
+                let n =
+                    read_more_chunked(stream, &mut pending, &mut net_buf, total_deadline).await?;
+                if n == 0 {
+                    return Err(UploadFailure::BadRequest(
+                        "Unexpected EOF inside chunk data",
+                    ));
+                }
+            }
+            let take = pending.len().min(remaining_chunk);
+            file.write_all(&pending[..take])
+                .await
+                .map_err(UploadFailure::Io)?;
+            pending.drain(..take);
+            remaining_chunk -= take;
+            total_written += take;
+        }
+
+        // Consume trailing `\r\n` after chunk data
+        while pending.len() < 2 {
+            let n = read_more_chunked(stream, &mut pending, &mut net_buf, total_deadline).await?;
+            if n == 0 {
+                return Err(UploadFailure::BadRequest("Missing CRLF after chunk data"));
+            }
+        }
+        if &pending[..2] != b"\r\n" {
+            return Err(UploadFailure::BadRequest("Malformed chunk terminator"));
+        }
+        pending.drain(..2);
+    }
+
+    file.flush().await.map_err(UploadFailure::Io)?;
     Ok(())
 }
 
@@ -918,7 +1249,25 @@ fn build_root_html(folders: &[SharedFolderConfig], port: u16, username: &str) ->
     )
 }
 
-fn build_dir_html(folder: &SharedFolderConfig, rel_sub: &str, dir_path: &Path) -> String {
+fn is_safe_share_entry(entry_path: &Path, canonical_root: &Path) -> Option<std::fs::Metadata> {
+    let sym = std::fs::symlink_metadata(entry_path).ok()?;
+    if sym.file_type().is_symlink() {
+        // Only reveal a symlink if its target actually resolves strictly inside the share jail.
+        let target = entry_path.canonicalize().ok()?;
+        if !target.starts_with(canonical_root) {
+            return None;
+        }
+        return std::fs::metadata(&target).ok();
+    }
+    Some(sym)
+}
+
+fn build_dir_html(
+    folder: &SharedFolderConfig,
+    rel_sub: &str,
+    dir_path: &Path,
+    canonical_root: &Path,
+) -> String {
     let share_display = html_escape(&folder.name);
     let share_url = percent_encode_segment(&folder.name);
     let display_prefix = if rel_sub.is_empty() {
@@ -943,7 +1292,10 @@ fn build_dir_html(folder: &SharedFolderConfig, rel_sub: &str, dir_path: &Path) -
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_str()?.to_string();
-                let meta = e.metadata().ok()?;
+                if name.starts_with(".ironbox-upload-") && name.ends_with(".tmp") {
+                    return None;
+                }
+                let meta = is_safe_share_entry(&e.path(), canonical_root)?;
                 Some((name, meta.is_dir(), meta.len()))
             })
             .collect();
@@ -1004,6 +1356,7 @@ fn build_path_propfind_xml(
     share_name: &str,
     rel_sub: &str,
     resolved: &Path,
+    canonical_root: &Path,
     include_children: bool,
 ) -> String {
     let enc_share = percent_encode_segment(share_name);
@@ -1017,20 +1370,28 @@ fn build_path_propfind_xml(
 
     let mut xml =
         String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
-    append_propfind_entry(&mut xml, &base_href, resolved);
+    if let Some(meta) = is_safe_share_entry(resolved, canonical_root) {
+        append_propfind_entry(&mut xml, &base_href, &meta);
+    }
 
     if include_children && resolved.is_dir() {
         if let Ok(entries) = std::fs::read_dir(resolved) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
+                    if name.starts_with(".ironbox-upload-") && name.ends_with(".tmp") {
+                        continue;
+                    }
                     let child_path: PathBuf = entry.path();
+                    let Some(meta) = is_safe_share_entry(&child_path, canonical_root) else {
+                        continue;
+                    };
                     let child_enc = percent_encode_segment(name);
-                    let child_href = if child_path.is_dir() {
+                    let child_href = if meta.is_dir() {
                         format!("{base_href}{child_enc}/")
                     } else {
                         format!("{base_href}{child_enc}")
                     };
-                    append_propfind_entry(&mut xml, &child_href, &child_path);
+                    append_propfind_entry(&mut xml, &child_href, &meta);
                 }
             }
         }
@@ -1039,12 +1400,12 @@ fn build_path_propfind_xml(
     xml
 }
 
-fn append_propfind_entry(xml: &mut String, href: &str, path: &Path) {
-    let meta = std::fs::metadata(path).ok();
-    let is_dir = path.is_dir();
-    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+fn append_propfind_entry(xml: &mut String, href: &str, meta: &std::fs::Metadata) {
+    let is_dir = meta.is_dir();
+    let len = if is_dir { 0 } else { meta.len() };
     let mtime: DateTime<Utc> = meta
-        .and_then(|m| m.modified().ok())
+        .modified()
+        .ok()
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(Utc::now);
     let rfc_date = mtime.format("%a, %d %b %Y %H:%M:%S GMT");

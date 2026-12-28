@@ -38,7 +38,17 @@ fn discover_windows_adapters() -> Vec<HostNetworkAdapter> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     // Read-only WMI/PowerShell query for installed network adapters (specifically detecting TAP-Windows).
-    let output = std::process::Command::new("powershell.exe")
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let output = std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",

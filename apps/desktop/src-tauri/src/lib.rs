@@ -112,6 +112,7 @@ pub fn run() {
             let state = app_handle.state::<AppState>();
             tauri::async_runtime::block_on(async {
                 state.runtime.shutdown_all().await;
+                state.switches.shutdown_all().await;
             });
         }
     });

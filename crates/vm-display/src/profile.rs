@@ -306,7 +306,9 @@ pub fn build_qemu_display_args(
                 args.push("none".into());
             }
             args.push("-spice".into());
-            args.push(format!("addr=127.0.0.1,port={port},disable-ticketing=on"));
+            // Ticketing (password authentication) stays enabled by default; the per-session
+            // CSPRNG password is injected via QMP `set_password` and never exposed on argv.
+            args.push(format!("addr=127.0.0.1,port={port}"));
         }
     }
 

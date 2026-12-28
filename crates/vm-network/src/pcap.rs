@@ -29,6 +29,7 @@ pub struct PcapCaptureWriter {
     writer: BufWriter<File>,
     packets: u64,
     bytes: u64,
+    cap_reached: bool,
 }
 
 impl PcapCaptureWriter {
@@ -60,14 +61,19 @@ impl PcapCaptureWriter {
             writer,
             packets: 0,
             bytes: 24,
+            cap_reached: false,
         })
     }
 
     pub fn write_frame(&mut self, frame: &[u8]) -> Result<(), NetworkError> {
+        if self.cap_reached {
+            return Ok(());
+        }
         let orig_len = frame.len() as u32;
         let incl_len = orig_len.min(PCAP_SNAPLEN);
         let next_bytes = self.bytes.saturating_add(16 + u64::from(incl_len));
         if next_bytes > MAX_PCAP_BYTES {
+            self.cap_reached = true;
             let _ = self.writer.flush();
             return Ok(());
         }
@@ -96,7 +102,7 @@ impl PcapCaptureWriter {
 
     pub fn status(&self) -> PcapCaptureStatus {
         PcapCaptureStatus {
-            active: true,
+            active: !self.cap_reached,
             path: Some(self.path.clone()),
             packets: self.packets,
             bytes: self.bytes,

@@ -145,7 +145,9 @@ export function VmSettingsPage({
 
   function addNic() {
     if (!draft) return;
-    const idx = draft.nics.length;
+    const existingIds = new Set(draft.nics.map((n) => n.id));
+    let idx = 0;
+    while (existingIds.has(`nic${idx}`)) idx++;
     const hex = () => Math.floor(Math.random() * 256).toString(16).padStart(2, "0");
     setDraft({
       ...draft,
@@ -155,7 +157,7 @@ export function VmSettingsPage({
           id: `nic${idx}`,
           name: `Adapter ${idx + 1}`,
           mode: "isolated",
-          network_id: "net-cyber-lab",
+          network_id: networks.find((n) => n.mode === "isolated")?.id ?? "net-cyber-lab",
           nic_model: "virtio_net",
           mac_address: `52:54:00:${hex()}:${hex()}:${hex()}`,
           link_up: true,
@@ -936,8 +938,13 @@ export function VmSettingsPage({
                       value={nic.mode}
                       onChange={(e) => {
                         const mode = e.target.value as NetworkMode;
+                        const matchingNet = networks.find((n) => n.mode === mode)?.id ?? null;
                         const nics = [...draft.nics];
-                        nics[idx] = { ...nic, mode };
+                        nics[idx] = {
+                          ...nic,
+                          mode,
+                          network_id: mode === "bridged" || mode === "disconnected" ? null : matchingNet,
+                        };
                         setDraft({ ...draft, nics });
                       }}
                     >
@@ -1119,8 +1126,28 @@ export function VmSettingsPage({
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        disabled={isRunning || pfHostPort < 1024 || pfGuestPort < 1}
+                        disabled={
+                          isRunning ||
+                          pfHostPort < 1024 ||
+                          pfHostPort > 65535 ||
+                          pfGuestPort < 1 ||
+                          pfGuestPort > 65535
+                        }
                         onClick={() => {
+                          const dup = draft.nics.some((n) =>
+                            n.port_forwards.some(
+                              (r) =>
+                                r.protocol.toLowerCase() === pfProto.toLowerCase() &&
+                                r.host_port === pfHostPort
+                            )
+                          );
+                          if (dup) {
+                            notify(
+                              "error",
+                              `Host port ${pfProto.toUpperCase()}:${pfHostPort} is already forwarded on this VM.`
+                            );
+                            return;
+                          }
                           const nics = [...draft.nics];
                           nics[idx] = {
                             ...nic,

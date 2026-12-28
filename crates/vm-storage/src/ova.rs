@@ -15,6 +15,26 @@ const MAX_OVF_BYTES: u64 = 4 * 1024 * 1024;
 const TAR_BLOCK: usize = 512;
 const MAX_TAR_ENTRIES: usize = 4096;
 
+const WINDOWS_RESERVED_SLUGS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.is_dir {
+            let _ = std::fs::remove_dir_all(&self.path);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OvaImportSpec {
     pub source_path: PathBuf,
@@ -158,7 +178,11 @@ pub async fn extract_ova_disk_to_qcow2(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("vmdk");
-    let staging = parent.join(format!("_ova_staging.{ext}"));
+    let staging = parent.join(format!("_ova_staging_{}.{ext}", uuid_stub()));
+    let _staging_guard = TempPathGuard {
+        path: staging.clone(),
+        is_dir: false,
+    };
 
     // Extract single target disk entry safely in blocking thread
     let src_ova = spec.source_path.clone();
@@ -170,9 +194,7 @@ pub async fn extract_ova_disk_to_qcow2(
     .await
     .map_err(|e| StorageError::ConstraintViolation(format!("OVA extract task failed: {e}")))??;
 
-    let convert_res = import_disk_to_qcow2(qemu_img, storage_root, &staging, &canonical_dst).await;
-    let _ = std::fs::remove_file(&staging);
-    convert_res
+    import_disk_to_qcow2(qemu_img, storage_root, &staging, &canonical_dst).await
 }
 
 /// Exports a stopped IronBox virtual machine into a portable OVF 1.0 `.ova` archive
@@ -196,20 +218,26 @@ pub async fn export_vm_to_ova(
         std::fs::create_dir_all(parent)?;
     }
 
-    let slug: String = vm_name
+    let raw_slug: String = vm_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect::<String>()
         .trim_matches('-')
         .to_string();
-    let slug = if slug.is_empty() {
+    let slug = if raw_slug.is_empty() {
         "ironbox-export".to_string()
+    } else if WINDOWS_RESERVED_SLUGS.contains(&raw_slug.to_ascii_uppercase().as_str()) {
+        format!("vm-{raw_slug}")
     } else {
-        slug
+        raw_slug
     };
 
     let stage_dir = storage_root.join(format!("_ova_export_{}", uuid_stub()));
     std::fs::create_dir_all(&stage_dir)?;
+    let _stage_guard = TempPathGuard {
+        path: stage_dir.clone(),
+        is_dir: true,
+    };
 
     let vmdk_name = format!("{slug}-disk0.vmdk");
     let ovf_name = format!("{slug}.ovf");
@@ -227,10 +255,7 @@ pub async fn export_vm_to_ova(
         canonical_disk.to_string_lossy().into_owned(),
         vmdk_path.to_string_lossy().into_owned(),
     ];
-    if let Err(e) = run_qemu_img(qemu_img, &args).await {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err(e);
-    }
+    run_qemu_img(qemu_img, &args).await?;
 
     let vmdk_file_size = std::fs::metadata(&vmdk_path)?.len();
     let ovf_xml = build_ovf_1_0_xml(
@@ -244,9 +269,8 @@ pub async fn export_vm_to_ova(
     );
     std::fs::write(&ovf_path, ovf_xml.as_bytes())?;
 
-    let stage_dir_clone = stage_dir.clone();
     let out_clone = canonical_out.clone();
-    let pack_res = tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
+    let size_bytes = tokio::task::spawn_blocking(move || -> Result<u64, StorageError> {
         let ovf_hash = sha256_file(&ovf_path)?;
         let vmdk_hash = sha256_file(&vmdk_path)?;
         let manifest =
@@ -264,10 +288,7 @@ pub async fn export_vm_to_ova(
         Ok(std::fs::metadata(&out_clone)?.len())
     })
     .await
-    .map_err(|e| StorageError::ConstraintViolation(format!("OVA packing task failed: {e}")))?;
-
-    let _ = std::fs::remove_dir_all(&stage_dir_clone);
-    let size_bytes = pack_res?;
+    .map_err(|e| StorageError::ConstraintViolation(format!("OVA packing task failed: {e}")))??;
 
     Ok(OvaExportResult {
         ova_path: canonical_out,
@@ -439,8 +460,12 @@ fn parse_ovf_xml(source_path: &Path, is_ova_archive: bool, xml: &str) -> OvaImpo
                     .to_ascii_lowercase();
                 let mb = if units.contains("giga") || units.contains("2^30") {
                     m.saturating_mul(1024)
+                } else if units.contains("mega") || units.contains("2^20") {
+                    m
                 } else if units.contains("kilo") || units.contains("2^10") {
                     m / 1024
+                } else if units.trim() == "byte" || units.trim() == "bytes" {
+                    m / (1024 * 1024)
                 } else {
                     m
                 };
@@ -450,7 +475,14 @@ fn parse_ovf_xml(source_path: &Path, is_ova_archive: bool, xml: &str) -> OvaImpo
         }
     }
 
-    let firmware = if xml.to_ascii_lowercase().contains("efi") {
+    let xml_lower = xml.to_ascii_lowercase();
+    let firmware = if xml_lower.contains("ovf:key=\"firmware\" ovf:value=\"efi\"")
+        || xml_lower.contains("ovf:key='firmware' ovf:value='efi'")
+        || xml_lower.contains("key=\"firmware\" value=\"efi\"")
+        || xml_lower.contains("<firmware type=\"efi")
+        || xml_lower.contains("<firmware type='efi")
+        || xml_lower.contains("uefi")
+    {
         FirmwareMode::Uefi
     } else {
         FirmwareMode::Bios
@@ -486,11 +518,20 @@ fn parse_ovf_xml(source_path: &Path, is_ova_archive: bool, xml: &str) -> OvaImpo
 fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
-    let start_idx = xml.find(&open)?;
-    let gt_rel = xml[start_idx..].find('>')?;
-    let val_start = start_idx + gt_rel + 1;
-    let end_rel = xml[val_start..].find(&close)?;
-    Some(xml[val_start..val_start + end_rel].trim().to_string())
+    let mut search = 0;
+    while let Some(rel) = xml[search..].find(&open) {
+        let start_idx = search + rel;
+        let after = start_idx + open.len();
+        let next_ch = xml[after..].chars().next();
+        if matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            let gt_rel = xml[start_idx..].find('>')?;
+            let val_start = start_idx + gt_rel + 1;
+            let end_rel = xml[val_start..].find(&close)?;
+            return Some(xml[val_start..val_start + end_rel].trim().to_string());
+        }
+        search = after;
+    }
+    None
 }
 
 fn split_items(xml: &str) -> Vec<&str> {
@@ -581,17 +622,19 @@ fn scan_tar_entries(file: &mut File) -> Result<Vec<TarEntryMeta>, StorageError> 
     let mut hdr = [0u8; TAR_BLOCK];
     let mut pax_override_name: Option<String> = None;
     let mut pax_override_size: Option<u64> = None;
+    let mut total_headers: usize = 0;
 
     loop {
-        if entries.len() >= MAX_TAR_ENTRIES {
+        if total_headers >= MAX_TAR_ENTRIES {
             return Err(StorageError::ConstraintViolation(
-                "OVA archive exceeds maximum safe TAR entry count (4096).".into(),
+                "OVA archive exceeds maximum safe TAR header count (4096).".into(),
             ));
         }
         let n = file.read(&mut hdr)?;
         if n == 0 || hdr.iter().all(|&b| b == 0) {
             break;
         }
+        total_headers += 1;
         if n < TAR_BLOCK {
             return Err(StorageError::ParseError(
                 "Truncated TAR header inside .ova archive.".into(),
@@ -817,10 +860,16 @@ fn cstr_from_bytes(bytes: &[u8]) -> String {
 }
 
 fn parse_tar_size(bytes: &[u8]) -> Result<u64, StorageError> {
-    // Support GNU base-256 binary size encoding (`0x80` high bit) as well as ASCII octal
-    if bytes[0] & 0x80 != 0 {
+    // Support GNU base-256 binary size encoding (`0x80` high bit) as well as ASCII octal.
+    // Reject negative base-256 values (`0x40` sign bit) and >64-bit overflows.
+    if bytes.len() == 12 && bytes[0] & 0x80 != 0 {
+        if (bytes[0] & 0x40) != 0 || (bytes[0] & 0x3f) != 0 || bytes[1..4].iter().any(|&b| b != 0) {
+            return Err(StorageError::ParseError(
+                "Invalid or overflowing GNU base-256 TAR size header.".into(),
+            ));
+        }
         let mut val: u64 = 0;
-        for &b in &bytes[1..] {
+        for &b in &bytes[4..12] {
             val = (val << 8) | u64::from(b);
         }
         return Ok(val);
